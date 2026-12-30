@@ -363,8 +363,9 @@ mod tests {
 
         let listed = make().handle_request(&json!({"id": 2, "method": "history.list"}));
         assert_eq!(listed["ok"], true);
-        assert_eq!(listed["result"][0]["Id"], "rec001");
-        assert_eq!(listed["result"][0]["Paths"][0], "D:\\接收\\文档.pdf");
+        assert_eq!(listed["result"], json!([]));
+        assert!(!data.join("history.json").exists());
+        std::fs::create_dir_all(&data).unwrap();
 
         // Corrupt history returns empty list instead of crashing.
         std::fs::write(data.join("history.json"), "not-json").unwrap();
