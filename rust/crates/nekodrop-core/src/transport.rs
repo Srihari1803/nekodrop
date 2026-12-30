@@ -41,20 +41,9 @@ pub struct Launch {
 }
 
 impl Launch {
+    // Modified 2026-12-30: deny non-AirDrop transport activation even with migrated settings.
     pub fn enabled(&self, s: &Settings) -> bool {
-        match self.name.as_str() {
-            "airdrop" => s.discoverable,
-            "localsend" => s.local_send_on,
-            "quickshare" => s.quick_share_on,
-            "mta" => s.mta_on,
-            "mtav1" => s.mta_v1_on,
-            "xiaomi" | "xiaomi-lyra" => s.xiaomi_share_on,
-            "huaweishare" => s.huawei_share_on,
-            _ => self
-                .plugin
-                .as_ref()
-                .is_some_and(|p| !s.plugins_off.contains(&p.manifest.id)),
-        }
+        self.name == "airdrop" && self.plugin.is_none() && s.discoverable
     }
 
     fn applet_name(&self) -> Option<&'static str> {
