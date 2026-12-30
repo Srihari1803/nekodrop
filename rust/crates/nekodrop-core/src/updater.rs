@@ -656,121 +656,17 @@ pub async fn check_updates(include_preview: bool, cache_path: &Path) -> CheckRes
 
 /// Checks for updates using custom `current` version and [`UpdateEndpoints`].
 pub async fn check_updates_with(
-    current: NumericVersion,
-    include_preview: bool,
-    cache_path: &Path,
-    endpoints: &UpdateEndpoints,
+    _current: NumericVersion,
+    _include_preview: bool,
+    _cache_path: &Path,
+    _endpoints: &UpdateEndpoints,
 ) -> CheckResult {
-    let Ok(http) = build_http_client(Duration::from_secs(20), "nekodrop-updater") else {
-        return CheckResult {
-            status: CheckStatus::Failed,
-            release: None,
-            newer_tag: None,
-            page_url: Some(endpoints.releases_page.clone()),
-            detail: Some("http client init failed".into()),
-        };
-    };
-
-    let mut rate_limited = false;
-    let mut failure_detail: Option<String> = None;
-
-    let (cached_etag, cached_json) = read_cache(cache_path);
-    let mut req = http
-        .get(&endpoints.releases_api)
-        .header("Accept", "application/vnd.github+json");
-    if let (Some(etag), Some(_)) = (&cached_etag, &cached_json) {
-        req = req.header("If-None-Match", etag);
-    }
-
-    let mut api_json: Option<String> = None;
-    match req.send().await {
-        Ok(resp) => {
-            let status = resp.status();
-            if status == reqwest::StatusCode::NOT_MODIFIED {
-                api_json = cached_json;
-            } else if status.is_success() {
-                let new_etag = resp
-                    .headers()
-                    .get("etag")
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_string);
-                if let Ok(body) = resp.text().await {
-                    write_cache(cache_path, new_etag.as_deref(), &body);
-                    api_json = Some(body);
-                }
-            } else if status == reqwest::StatusCode::FORBIDDEN
-                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-            {
-                rate_limited = true;
-            } else {
-                failure_detail = Some(format!("HTTP {}", status.as_u16()));
-            }
-        }
-        Err(e) => {
-            failure_detail = Some(e.to_string());
-        }
-    }
-
-    if let Some(json) = api_json {
-        if let Ok(rel) =
-            parse_releases_with_prefix(&json, current, include_preview, &endpoints.download_url_prefix)
-        {
-            return match rel {
-                Some(r) => CheckResult {
-                    status: CheckStatus::Available,
-                    release: Some(r),
-                    newer_tag: None,
-                    page_url: None,
-                    detail: None,
-                },
-                None => CheckResult {
-                    status: CheckStatus::UpToDate,
-                    release: None,
-                    newer_tag: None,
-                    page_url: None,
-                    detail: None,
-                },
-            };
-        }
-    }
-
-    // Browser-style HTTPS fallback on github.com when api.github.com fails or is rate-limited.
-    let (web_ok, web_rel, web_tag, web_url) =
-        find_newer_from_web(&http, current, include_preview, endpoints).await;
-    if let Some(rel) = web_rel {
-        return CheckResult {
-            status: CheckStatus::Available,
-            release: Some(rel),
-            newer_tag: None,
-            page_url: None,
-            detail: None,
-        };
-    }
-    if web_ok && web_tag.is_none() {
-        return CheckResult {
-            status: CheckStatus::UpToDate,
-            release: None,
-            newer_tag: None,
-            page_url: None,
-            detail: None,
-        };
-    }
-    if rate_limited {
-        CheckResult {
-            status: CheckStatus::RateLimited,
-            release: None,
-            newer_tag: web_tag,
-            page_url: Some(web_url.unwrap_or_else(|| endpoints.releases_page.clone())),
-            detail: None,
-        }
-    } else {
-        CheckResult {
-            status: CheckStatus::Failed,
-            release: None,
-            newer_tag: web_tag,
-            page_url: Some(web_url.unwrap_or_else(|| endpoints.releases_page.clone())),
-            detail: failure_detail,
-        }
+    CheckResult {
+        status: CheckStatus::Failed,
+        release: None,
+        newer_tag: None,
+        page_url: None,
+        detail: Some("Network updates disabled by privacy policy".into()),
     }
 }
 
@@ -919,55 +815,12 @@ async fn find_newer_from_web(
 /// Downloads and SHA-256 verifies a [`Release`] installer into `dest_dir`,
 /// using 30s response-header timeout, 45s read-stall timeout, and source/mirror fallback.
 pub async fn download_verified_installer(
-    release: &Release,
-    source: &str,
-    dest_dir: &Path,
-    progress: Option<&(dyn Fn(DownloadProgress) + Send + Sync)>,
+    _release: &Release,
+    _source: &str,
+    _dest_dir: &Path,
+    _progress: Option<&(dyn Fn(DownloadProgress) + Send + Sync)>,
 ) -> Result<PathBuf, String> {
-    fs::create_dir_all(dest_dir).map_err(|e| format!("create update dir: {e}"))?;
-    let path = dest_dir.join(format!("nekodrop-{}-setup.exe", release.version));
-    let http = build_http_client(Duration::from_secs(600), "nekodrop-updater")?;
-    let mut errors = Vec::new();
-
-    for attempt in download_sources(&release.url, source) {
-        // A mirror restarts at byte zero; never show the previous source's progress.
-        if let Some(cb) = progress {
-            cb(DownloadProgress { percent: 0, bytes_per_second: 0 });
-        }
-        let host = reqwest::Url::parse(&attempt)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_string))
-            .unwrap_or_else(|| attempt.clone());
-
-        match fetch_to_file_with_timeouts(&http, &attempt, &path, progress).await {
-            Ok(()) => {}
-            Err(e) => {
-                let _ = fs::remove_file(&path);
-                errors.push(format!("{host}: {e}"));
-                continue;
-            }
-        }
-
-        match verify_file_sha256(&path, &release.sha256) {
-            Ok(true) => return Ok(path),
-            Ok(false) => {
-                let _ = fs::remove_file(&path);
-                errors.push(format!(
-                    "{host}: the download does not match the published SHA-256"
-                ));
-            }
-            Err(e) => {
-                let _ = fs::remove_file(&path);
-                errors.push(format!("{host}: sha256 check failed: {e}"));
-            }
-        }
-    }
-
-    if errors.is_empty() {
-        Err("the download failed".into())
-    } else {
-        Err(errors.join("; "))
-    }
+    Err("Network updates disabled by privacy policy".into())
 }
 
 async fn fetch_to_file_with_timeouts(
@@ -1225,94 +1078,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn check_updates_and_download_verified_installer_local_http() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let installer_bytes = b"MZ-fake-setup-exe-payload".to_vec();
-        let sha = hex::encode(Sha256::digest(&installer_bytes));
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let base = format!("http://127.0.0.1:{}", addr.port());
-        let releases_json = serde_json::json!([{
-            "tag_name": "v3.9.9",
-            "draft": false,
-            "prerelease": false,
-            "html_url": format!("{base}/releases/tag/v3.9.9"),
-            "assets": [{
-                "name": "nekodrop-3.9.9-setup.exe",
-                "digest": format!("sha256:{sha}"),
-                "browser_download_url": format!("{base}/releases/download/v3.9.9/nekodrop-3.9.9-setup.exe")
-            }]
-        }])
-        .to_string();
-
-        let srv_bytes = installer_bytes.clone();
-        let srv_json = releases_json.clone();
-        let server = tokio::spawn(async move {
-            for _ in 0..3 {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    break;
-                };
-                let mut buf = [0u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let first = req.lines().next().unwrap_or("");
-                if first.contains("/releases.json") {
-                    if req.contains("If-None-Match: \"v1\"") {
-                        let resp = "HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\n\r\n";
-                        let _ = sock.write_all(resp.as_bytes()).await;
-                    } else {
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                            srv_json.len(),
-                            srv_json
-                        );
-                        let _ = sock.write_all(resp.as_bytes()).await;
-                    }
-                } else if first.contains("nekodrop-3.9.9-setup.exe") {
-                    let hdr = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
-                        srv_bytes.len()
-                    );
-                    let _ = sock.write_all(hdr.as_bytes()).await;
-                    let _ = sock.write_all(&srv_bytes).await;
-                }
-            }
-        });
-
+    async fn privacy_policy_disables_update_checks() {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path().join("update-cache.json");
-        let endpoints = UpdateEndpoints {
-            releases_api: format!("{base}/releases.json"),
-            releases_atom: format!("{base}/releases.atom"),
-            releases_latest: format!("{base}/releases/latest"),
-            tag_url_prefix: format!("{base}/releases/tag/"),
-            download_url_prefix: format!("{base}/releases/download/"),
-            releases_page: format!("{base}/releases"),
-        };
-        let cur = NumericVersion::parse("3.2.3").unwrap();
-
-        let res1 = check_updates_with(cur, false, &cache, &endpoints).await;
-        assert_eq!(res1.status, CheckStatus::Available);
-        let rel = res1.release.expect("release");
-        assert_eq!(rel.tag, "v3.9.9");
-
-        // Second check hits ETag 304 and still parses cached JSON.
-        let res2 = check_updates_with(cur, false, &cache, &endpoints).await;
-        assert_eq!(res2.status, CheckStatus::Available);
-
-        let reports = std::sync::Mutex::new(Vec::new());
-        let report = |p: DownloadProgress| reports.lock().unwrap().push(p.percent);
-        let dl_path = download_verified_installer(&rel, "github", dir.path(), Some(&report))
-            .await
-            .expect("verified installer");
-        assert_eq!(std::fs::read(&dl_path).unwrap(), installer_bytes);
-        let reports = reports.into_inner().unwrap();
-        assert_eq!(reports.first(), Some(&0));
-        assert_eq!(reports.last(), Some(&100));
-        assert!(reports.windows(2).all(|p| p[0] <= p[1] && p[0] < 100));
-        server.abort();
+        let result = check_updates(false, &cache).await;
+        assert_eq!(result.status, CheckStatus::Failed);
+        assert!(result.release.is_none());
+        assert!(result.page_url.is_none());
+        assert!(!cache.exists());
     }
 }
