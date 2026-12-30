@@ -203,14 +203,6 @@ fn official() -> &'static [Value] {
             "radar",
             "list",
             "grid",
-            "quickshare",
-            "huaweishare",
-            "xiaomi",
-            "localsend",
-            "mta",
-            "mtav1",
-            "relay",
-            "clash",
             "appleidplus"
         )
     })
@@ -894,6 +886,15 @@ mod tests {
         assert!(shop.stale());
         shop.receive(json!({"plugins":[],"themes":[],"errors":{}}));
         assert!(super::items(&shop.catalog["themes"]).is_empty());
+    }
+
+    #[test]
+    fn native_module_catalog_matches_airdrop_installer_allowlist() {
+        let ids: Vec<_> = super::official()
+            .iter()
+            .map(|item| item["module"].as_str().expect("module id"))
+            .collect();
+        assert_eq!(ids.as_slice(), super::Modules::AIRDROP_CLIENT);
     }
 
     #[test]

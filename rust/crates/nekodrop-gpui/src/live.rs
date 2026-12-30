@@ -42,7 +42,7 @@ mod catalog {
         }
     }
 }
-use nekodrop_core::modules::{Modules, load_enabled_modules};
+use nekodrop_core::modules::{Modules, load_airdrop_enabled_modules};
 use nekodrop_core::updater;
 use nekodrop_win_platform::uac;
 use std::path::Path;
@@ -156,7 +156,7 @@ impl Desktop {
                     .plugins
                     .parent()
                     .ok_or("missing app folder")?;
-                let modules = load_enabled_modules(&root.join("modules.json"));
+                let modules = load_airdrop_enabled_modules(&root.join("modules.json"));
                 let settings = self.core.settings().map_err(err)?;
                 Ok(
                     json!({"experiments":self.experiments(),"plugins":self.installed_with_options()?,"sources":settings.store_sources,
@@ -415,11 +415,13 @@ pub fn startup_appearance() -> Snapshot {
         ..Snapshot::default()
     };
     if let Ok(paths) = nekodrop_core::persistence::AppPaths::discover() {
-        if let Ok(settings) = nekodrop_core::persistence::SettingsRepository(paths.settings.clone()).load() {
+        let modules = load_airdrop_enabled_modules(&paths.plugins.with_file_name("modules.json"));
+        if let Ok(mut settings) = nekodrop_core::persistence::SettingsRepository(paths.settings.clone()).load() {
+            modules.apply_to_settings(&mut settings);
             snapshot.apply_appearance(&settings);
             snapshot.quit_on_home_close = settings.quit_on_home_close;
         }
-        if load_enabled_modules(&paths.plugins.with_file_name("modules.json")).has(Modules::THEMES) {
+        if modules.has(Modules::THEMES) {
             snapshot.themes = Arc::new(skins::discover(&paths.settings.with_file_name("themes")));
         } else {
             snapshot.themes = Arc::new(Vec::new());
@@ -462,7 +464,7 @@ fn installed_view_changes_preserve_original_indices() {
         (vec!["radar"], vec![0], 0),
     ] {
         nekodrop_core::modules::save_enabled_modules(&file, &ids).unwrap();
-        s.sync_views(&load_enabled_modules(&file), "list");
+        s.sync_views(&load_airdrop_enabled_modules(&file), "list");
         assert_eq!((s.views.clone(),s.view),(expected,selected));
     }
 }
@@ -484,7 +486,7 @@ fn finder_switch_and_tray_follow_module_changes() {
         if installed { ids.push(Modules::FINDER); }
         save_enabled_modules(&file, &ids).unwrap();
         let mut state = Snapshot { version, ..Default::default() };
-        state.sync_modules(&load_enabled_modules(&file), saved);
+        state.sync_modules(&load_airdrop_enabled_modules(&file), saved);
         assert_eq!(state.finder_installed, installed);
         assert_eq!(state.finder_look, enabled);
         let raw = Settings { finder_look: saved, ..Default::default() };
@@ -832,7 +834,7 @@ async fn run(
         link.request_status().await;
     }
     let module_file = d.core.paths().plugins.with_file_name("modules.json");
-    let mut modules = load_enabled_modules(&module_file);
+    let mut modules = load_airdrop_enabled_modules(&module_file);
     let mut s = Snapshot {
         themes: Arc::new(d.themes()),
         system: crate::skin::system(),
@@ -888,11 +890,6 @@ async fn run(
     let mut mtav1_hold = false;
     let mut requests = tokio::task::JoinSet::new();
     let mut recent = TransferTrace::default();
-    // Check immediately on startup, then recover an exited watcher without
-    // waiting for the next Windows sign-in or toggling the plugin.
-    let mut check_clash = tokio::time::Instant::now();
-    let mut watcher = nekodrop_win_platform::clash_tun::WatcherRepair::default();
-    let mut watcher_job = tokio::task::JoinSet::new();
     // Idle UI wakes at 5 Hz rather than 25 Hz. Service maintenance uses wall
     // clock deadlines, so discovery and keep-alives keep their original cadence.
     let mut next_tick = tokio::time::Instant::now();
@@ -925,23 +922,6 @@ async fn run(
     loop {
         let input = tokio::select! {
                  Some(_)=requests.join_next(), if !requests.is_empty()=>continue,
-                 Some(result)=watcher_job.join_next(), if !watcher_job.is_empty()=>{
-                     watcher = result.unwrap_or_default();
-                     check_clash = watcher.next_check(std::time::Instant::now()).into();
-                     continue;
-                 },
-                 _=tokio::time::sleep_until(check_clash), if !updating && !cfg!(test) && watcher_job.is_empty()=>{
-                     let mut repair = std::mem::take(&mut watcher);
-                     let path = module_file.clone();
-                     let setting = settings.clash_link.clone();
-                     watcher_job.spawn_blocking(move || {
-                         if let Some(sid) = nekodrop_win_shell::single_instance::current_user_sid() {
-                             repair.resume_missing_watcher(&path, &setting, &sid);
-                         }
-                         repair
-                     });
-                     continue;
-                 },
                  Some(job)=mcp_io.join_next(), if !mcp_io.is_empty()=>{
                      dirty=true;
                      if let Some(action)=job.ok().and_then(|job|access.finish_io(job,&mut s)){
@@ -1566,7 +1546,7 @@ async fn run(
                     }
                     "settings.changed" | "plugins.changed" => {
                         if v["event"]=="plugins.changed" {
-                            modules = load_enabled_modules(&module_file);
+                            modules = load_airdrop_enabled_modules(&module_file);
                             if !modules.has(Modules::XIAOMI) {
                                 crate::xiaomi_share::reset_pairing();
                             }
@@ -1904,7 +1884,6 @@ async fn run(
         link.set_panel_visible(false).await;
         link.client_quit(Duration::from_millis(750)).await;
     }
-    watcher_job.shutdown().await;
     requests.shutdown().await;
     Arc::try_unwrap(d)
         .map_err(|_| "desktop request still alive")?

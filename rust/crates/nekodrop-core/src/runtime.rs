@@ -2,7 +2,7 @@
 //! One per-user runtime per daemon. RPC framing and process I/O stay outside.
 use crate::{
     history::{TransferHistory, TransferRecord},
-    modules::{EnabledModules, load_enabled_modules},
+    modules::{EnabledModules, load_airdrop_enabled_modules, load_enabled_modules},
     persistence::{AppPaths, SettingsRepository},
     plugin_host::{sanitize_service_state, PluginHost},
     protocols::{ProtocolHost, ProtocolSpec},
@@ -24,6 +24,7 @@ use tokio::{
 
 struct Hosts {
     modules: EnabledModules,
+    airdrop_only: bool,
     changing: Vec<String>,
     protocols: ProtocolHost,
     gates: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
@@ -112,7 +113,7 @@ impl CoreRuntime {
     /// Starts an in-process `CoreRuntime` for desktop or headless use.
     /// When `announce` is `true`, `ServiceLink` sends `{"do":"client-open"}` on connect.
     pub fn open_desktop(announce: bool) -> io::Result<Self> {
-        let mut runtime = Self::new(AppPaths::discover()?, Vec::new());
+        let mut runtime = Self::new_with_policy(AppPaths::discover()?, Vec::new(), true);
         if runtime.lan_only {
             // Windows owns the adapter; never send client-open or wake to an old service.
             return Ok(runtime);
@@ -141,12 +142,21 @@ impl CoreRuntime {
     }
 
     pub fn new(paths: AppPaths, specs: Vec<ProtocolSpec>) -> Self {
+        Self::new_with_policy(paths, specs, false)
+    }
+
+    fn new_with_policy(paths: AppPaths, specs: Vec<ProtocolSpec>, airdrop_only: bool) -> Self {
         let settings = SettingsRepository(paths.settings.clone());
         if settings.purge_recent_senders().is_err() {
             eprintln!("Could not remove legacy sender history");
         }
         let mut hosts = Hosts {
-            modules: load_enabled_modules(&paths.plugins.with_file_name("modules.json")),
+            modules: if airdrop_only {
+                load_airdrop_enabled_modules(&paths.plugins.with_file_name("modules.json"))
+            } else {
+                load_enabled_modules(&paths.plugins.with_file_name("modules.json"))
+            },
+            airdrop_only,
             changing: Vec::new(),
             protocols: ProtocolHost::new(specs),
             gates: HashMap::new(),
@@ -570,7 +580,12 @@ impl CoreRuntime {
     pub fn reload_plugins(&self) -> Value {
         let next = PluginHost::load(&self.paths.plugins);
         let mut hosts = self.hosts.lock().unwrap();
-        let modules = load_enabled_modules(&self.paths.plugins.with_file_name("modules.json"));
+        let module_file = self.paths.plugins.with_file_name("modules.json");
+        let modules = if hosts.airdrop_only {
+            load_airdrop_enabled_modules(&module_file)
+        } else {
+            load_enabled_modules(&module_file)
+        };
         if hosts.modules != modules {
             hosts.modules = modules;
             // Stop removed workers before notifying either frontend. Reapply
@@ -722,6 +737,40 @@ mod tests {
         let upgraded = CoreRuntime::new(AppPaths::new(dir, dir), vec![]);
         assert!(!upgraded.lan_only());
         assert!(upgraded.settings().unwrap().discoverable);
+    }
+
+    #[tokio::test]
+    async fn native_airdrop_policy_survives_reload_and_stale_settings() {
+        use crate::modules::{Modules, save_enabled_modules};
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(tmp.path(), tmp.path());
+        let module_file = tmp.path().join("modules.json");
+        let flags = json!({
+            "LocalSendOn":true, "QuickShareOn":true, "MtaOn":true, "RelayOn":true,
+            "CheckUpdates":true, "PreviewUpdates":true, "ClashLink":"auto", "Discoverable":true,
+        });
+        fs::write(&paths.settings, flags.to_string()).unwrap();
+        let rt = CoreRuntime::new_with_policy(paths, vec![spec(Arc::new(Probe::default()))], true);
+        let check = || {
+            let s = rt.settings().unwrap();
+            assert!(s.discoverable);
+            assert!(!s.local_send_on && !s.quick_share_on && !s.mta_on && !s.relay_on);
+            assert!(!s.check_updates && !s.preview_updates);
+            assert_eq!(s.clash_link, "off");
+            assert!(!rt.module_enabled(Modules::LOCAL_SEND));
+            assert!(!rt.module_enabled(Modules::CLASH));
+            assert!(rt.module_enabled(Modules::VIEW_RADAR));
+            assert_eq!(rt.status()["protocols"], json!([]));
+            assert_eq!(rt.protocol("protocol.start", &json!({"protocol":"localsend"})).unwrap_err(), "protocol disabled");
+        };
+        check();
+        save_enabled_modules(&module_file, &["radar", "themes", "localsend", "clash"]).unwrap();
+        rt.reload_plugins();
+        rt.update_settings(&flags).unwrap();
+        check();
+        assert!(rt.settings.load().unwrap().local_send_on);
+        assert!(rt.settings.load().unwrap().check_updates);
+        assert_eq!(rt.settings.load().unwrap().clash_link, "auto");
     }
 
     #[tokio::test]

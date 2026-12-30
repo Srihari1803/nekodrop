@@ -1,7 +1,7 @@
 use super::*;
 use nekodrop_contracts::plugin_manifest::{permissions, PluginManifest};
 use nekodrop_core::{
-    modules::{load_enabled_modules, ModuleSettingsStore, Modules},
+    modules::{load_airdrop_enabled_modules, ModuleSettingsStore, Modules},
     plugin_host::PluginHost,
     plugin_installer::PluginInstaller,
     store::{StoreCatalog, StoreEntry, ThemeEntry},
@@ -50,6 +50,13 @@ fn elevated(args: Vec<String>) -> Result<String, String> {
     Ok(detail.unwrap_or_else(|| L::t("store.installed")))
 }
 pub(super) fn cli(args: &[String]) -> Result<i32, String> {
+    if let [op, list] = args {
+        if op == "modules" && list.split([',', ';', ' ']).map(str::trim)
+            .filter(|id| !id.is_empty()).any(|id| !Modules::airdrop_supported(id))
+        {
+            return Err("Module unavailable in AirDrop-only client".into());
+        }
+    }
     let exe = std::env::current_exe().map_err(err)?;
     let root = exe.parent().ok_or("missing installation path")?;
     let (code, msg) = PluginInstaller::run_op(
@@ -253,7 +260,7 @@ impl Desktop {
                 let mut ids = Vec::new();
                 let before_modules = if cmd == "set_builtin_modules" {
                     let path = self.core.paths().plugins.with_file_name("modules.json");
-                    Some(load_enabled_modules(&path))
+                    Some(load_airdrop_enabled_modules(&path))
                 } else {
                     None
                 };
@@ -299,6 +306,9 @@ impl Desktop {
                     "set_builtin_modules" => {
                         let modules: Vec<String> =
                             serde_json::from_value(a["modules"].clone()).map_err(err)?;
+                        if modules.iter().any(|id| !Modules::airdrop_supported(id)) {
+                            return Err("Module unavailable in AirDrop-only client".into());
+                        }
                         if before_modules.as_ref().is_some_and(|m| m.has(Modules::APPLE_ID_PLUS))
                             && !modules.iter().any(|id| id == Modules::APPLE_ID_PLUS)
                             && nekodrop_core::identity::is_tpm_profile(&nekodrop_core::appleid::AppleIdentity::default_out_dir())
@@ -327,22 +337,10 @@ impl Desktop {
                 drop(change);
                 if let Some(before) = before_modules {
                     let path = self.core.paths().plugins.with_file_name("modules.json");
-                    let after = load_enabled_modules(&path);
+                    let after = load_airdrop_enabled_modules(&path);
                     let patch = module_change_settings_patch(&before, &after);
                     if patch != json!({}) {
                         self.core.update_settings(&patch).map_err(err)?;
-                    }
-                    if before.listed(Modules::CLASH) != after.listed(Modules::CLASH) {
-                        let app = path.parent().ok_or("missing app folder")?.to_owned();
-                        let enable = after.listed(Modules::CLASH);
-                        if !enable || self.core.settings().map_err(err)?.clash_link != "off" {
-                            let ok = tokio::task::spawn_blocking(move || {
-                                use nekodrop_win_platform::clash_tun;
-                                if enable { clash_tun::start_watcher(&app) }
-                                else { clash_tun::stop_watcher(&app) }
-                            }).await.map_err(err)?;
-                            if !ok { return Err("Clash TUN watcher update failed".into()); }
-                        }
                     }
                 }
                 Ok(json!(message))
@@ -381,7 +379,7 @@ fn module_change_settings_patch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nekodrop_core::modules::save_enabled_modules;
+    use nekodrop_core::modules::{load_enabled_modules, save_enabled_modules};
 
     fn modules_with(ids: &[&str]) -> nekodrop_core::modules::EnabledModules {
         let dir = tempfile::tempdir().expect("tempdir");

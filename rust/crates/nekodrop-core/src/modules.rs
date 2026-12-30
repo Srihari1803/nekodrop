@@ -44,6 +44,21 @@ impl Modules {
     pub const VIEWS: &'static [&'static str] =
         &[Self::VIEW_RADAR, Self::VIEW_LIST, Self::VIEW_GRID];
 
+    /// Built-in modules supported by the native AirDrop-only client and installer.
+    pub const AIRDROP_CLIENT: &'static [&'static str] = &[
+        Self::THEMES,
+        Self::DRAG_FLOAT,
+        Self::FINDER,
+        Self::VIEW_RADAR,
+        Self::VIEW_LIST,
+        Self::VIEW_GRID,
+        Self::APPLE_ID_PLUS,
+    ];
+
+    pub fn airdrop_supported(id: &str) -> bool {
+        Self::AIRDROP_CLIENT.iter().any(|m| m.eq_ignore_ascii_case(id.trim()))
+    }
+
     /// Every built-in optional module ID in canonical display/serialization order.
     pub const ALL: &'static [&'static str] = &[
         Self::QUICK_SHARE,
@@ -73,6 +88,7 @@ pub struct EnabledModules {
     installed: Option<HashSet<String>>,
     managed: bool,
     clash_auto: bool,
+    airdrop_only: bool,
 }
 
 impl Default for EnabledModules {
@@ -88,6 +104,7 @@ impl EnabledModules {
             installed: None,
             managed: false,
             clash_auto: false,
+            airdrop_only: false,
         }
     }
 
@@ -102,11 +119,14 @@ impl EnabledModules {
     }
 
     pub fn set_clash_auto(&mut self, on: bool) {
-        self.clash_auto = on;
+        self.clash_auto = on && !self.airdrop_only;
     }
 
     /// True when `module` is listed in `modules.json` (or is a legacy module on an unmanaged install).
     pub fn listed(&self, module: &str) -> bool {
+        if self.airdrop_only && !Modules::airdrop_supported(module) {
+            return false;
+        }
         match &self.installed {
             None => !module.eq_ignore_ascii_case(Modules::APPLE_ID_PLUS),
             Some(set) => set.contains(&module.to_ascii_lowercase()),
@@ -187,13 +207,18 @@ impl EnabledModules {
         if !self.has(Modules::APPLE_ID_PLUS) {
             settings.apple_id_plus_on = false;
         }
+        if self.airdrop_only {
+            settings.check_updates = false;
+            settings.preview_updates = false;
+            settings.clash_link = "off".into();
+        }
         settings.device_view = self.resolve_view(Some(&settings.device_view)).to_string();
     }
 
     /// Mutable variant matching `Modules.Apply(Settings)` in C#: updates `clash_auto`
     /// from `settings.clash_link == "auto"` before applying module gating.
     pub fn apply_to_settings_sync(&mut self, settings: &mut Settings) {
-        self.clash_auto = settings.clash_link == "auto";
+        self.set_clash_auto(settings.clash_link == "auto");
         self.apply_to_settings(settings);
     }
 }
@@ -493,7 +518,20 @@ pub fn load_enabled_modules(path: &Path) -> EnabledModules {
         installed: Some(set),
         managed: true,
         clash_auto: false,
+        airdrop_only: false,
     }
+}
+
+/// Read the native client's effective modules without rewriting the legacy
+/// configuration. Missing/corrupt files keep local appearance and views, not
+/// retired protocols or opt-in account helpers.
+pub fn load_airdrop_enabled_modules(path: &Path) -> EnabledModules {
+    let mut modules = load_enabled_modules(path);
+    modules.airdrop_only = true;
+    if let Some(installed) = &mut modules.installed {
+        installed.retain(|id| Modules::airdrop_supported(id));
+    }
+    modules
 }
 
 /// Normalizes and atomically writes `{ "modules": [...] }` to `path` (`modules.json`).
@@ -787,6 +825,43 @@ mod tests {
             assert_eq!(state.has(m), *m != Modules::APPLE_ID_PLUS, "{m}");
         }
         assert_eq!(state.resolve_view(Some("grid")), "grid");
+    }
+
+    #[test]
+    fn native_airdrop_modules_never_restore_legacy_protocols() {
+        let dir = test_dir("native-airdrop-only");
+        let path = dir.join("modules.json");
+        for raw in [None, Some("{broken"), Some(r#"{"modules":["QuickShare","localsend","mta","mtav1","clash","other","grid","appleidplus"]}"#)] {
+            if let Some(raw) = raw {
+                fs::write(&path, raw).unwrap();
+            }
+            let mut modules = load_airdrop_enabled_modules(&path);
+            assert!(modules.enabled_list().iter().all(|id| Modules::airdrop_supported(id)));
+            assert!(!modules.has("other"));
+            let managed = raw.is_some_and(|s| s.contains("grid"));
+            assert_eq!(modules.is_managed(), managed);
+            assert_eq!(modules.has(Modules::APPLE_ID_PLUS), managed);
+            assert!(modules.has(Modules::VIEW_GRID));
+            assert_eq!(modules.has(Modules::THEMES), !managed);
+            modules.set_clash_auto(true);
+            assert!(!modules.has(Modules::CLASH));
+            let mut settings = Settings {
+                quick_share_on: true, huawei_share_on: true, xiaomi_share_on: true,
+                local_send_on: true, mta_on: true, mta_v1_on: true, relay_on: true,
+                check_updates: true, preview_updates: true, clash_link: "auto".into(),
+                discoverable: true, ..Settings::default()
+            };
+            modules.apply_to_settings_sync(&mut settings);
+            assert!(!settings.quick_share_on && !settings.huawei_share_on && !settings.xiaomi_share_on);
+            assert!(!settings.local_send_on && !settings.mta_on && !settings.mta_v1_on && !settings.relay_on);
+            assert!(!settings.check_updates && !settings.preview_updates);
+            assert_eq!(settings.clash_link, "off");
+            assert!(settings.discoverable);
+            assert!(!modules.clash_auto());
+            assert_eq!(fs::read_to_string(&path).ok().as_deref(), raw);
+        }
+        save_enabled_modules(&path, &["mta"]).unwrap();
+        assert_eq!(load_airdrop_enabled_modules(&path).enabled_list(), vec!["radar"]);
     }
 
     #[test]
