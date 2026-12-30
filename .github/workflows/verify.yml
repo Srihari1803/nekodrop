@@ -2,13 +2,13 @@
 # release-version/CHANGELOG checks in GitHub Actions instead of burning local SSDs.
 #
 # - PRs run fast version/CHANGELOG checks here (build.yml handles parallel PR Rust/UI/radio CI).
-# - Pushes to main fan out across 3 parallel Windows jobs + 1 Ubuntu check.
+# - Pushes to main and the AirDrop-only development branch run cloud verification.
 # - Manual dispatch (`gh workflow run verify.yml --ref <branch>`) can verify any branch
 #   in the cloud on demand, optionally scoped to specific crates via `-f crates="..."`.
 name: verify
 on:
   push:
-    branches: [main]
+    branches: [main, feature/airdrop-only-rea]
     paths:
       - 'rust/**'
       - 'ui/**'
