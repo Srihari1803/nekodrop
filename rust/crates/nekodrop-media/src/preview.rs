@@ -172,59 +172,14 @@ pub async fn read_bounded_response(
 
 /// Fetches `request` with a total `PREVIEW_TIMEOUT` (3500 ms) covering both headers and body,
 /// rejecting payloads exceeding `MAX_PREVIEW_BYTES` (2 MiB).
+// Modified 2026-12-30: never contact external preview providers.
 pub async fn fetch_preview_bytes(
-    client: &reqwest::Client,
-    request: reqwest::Request,
-) -> Option<Vec<u8>> {
-    tokio::time::timeout(PREVIEW_TIMEOUT, async {
-        let response = client.execute(request).await.ok()?;
-        read_bounded_response(response, MAX_PREVIEW_BYTES).await
-    })
-    .await
-    .ok()
-    .flatten()
-}
+    _client: &reqwest::Client,
+    _request: reqwest::Request,
+) -> Option<Vec<u8>> { None }
 
-/// Fetches a 16:9 cover thumbnail and video title for YouTube and Bilibili URLs
-/// within `3500 ms`, falling back silently to `existing_thumb` on offline/timeout.
-pub async fn try_fetch_link_preview(url: &str, existing_thumb: Option<&Path>) -> LinkPreview {
-    let fallback = LinkPreview {
-        title: None,
-        thumb_path: existing_thumb.map(Path::to_path_buf),
-    };
-    if !is_sendable_url(url) {
-        return fallback;
-    }
-    let Ok(parsed) = reqwest::Url::parse(url) else {
-        return fallback;
-    };
-    let Ok(client) = build_preview_client() else {
-        return fallback;
-    };
-
-    if let Some(yt_id) = try_extract_youtube_id(url) {
-        let (title, thumb) = tokio::join!(
-            fetch_youtube_title(&client, &yt_id),
-            fetch_youtube_thumb_16x9(&client, &yt_id),
-        );
-        return LinkPreview {
-            title,
-            thumb_path: thumb.or(fallback.thumb_path),
-        };
-    }
-
-    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
-    if matches!(
-        host.as_str(),
-        "b23.tv" | "www.b23.tv" | "bilibili.com" | "www.bilibili.com" | "m.bilibili.com"
-    ) {
-        let mut target = parsed;
-        if target.set_scheme("https").is_ok() && allowed_preview_target(&target) {
-            return fetch_bilibili_preview(&client, target.as_str(), existing_thumb).await;
-        }
-    }
-
-    fallback
+pub async fn try_fetch_link_preview(_url: &str, existing_thumb: Option<&Path>) -> LinkPreview {
+    LinkPreview { title: None, thumb_path: existing_thumb.map(Path::to_path_buf) }
 }
 
 async fn fetch_youtube_title(client: &reqwest::Client, video_id: &str) -> Option<String> {
@@ -269,83 +224,6 @@ async fn fetch_youtube_thumb_16x9(client: &reqwest::Client, video_id: &str) -> O
     None
 }
 
-async fn fetch_bilibili_preview(
-    client: &reqwest::Client,
-    url: &str,
-    existing_thumb: Option<&Path>,
-) -> LinkPreview {
-    let fallback = LinkPreview {
-        title: None,
-        thumb_path: existing_thumb.map(Path::to_path_buf),
-    };
-    let Ok(Ok(mut resp)) = tokio::time::timeout(
-        PREVIEW_TIMEOUT,
-        client
-            .get(url)
-            .header(reqwest::header::ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.8")
-            .send(),
-    )
-    .await
-    else {
-        return fallback;
-    };
-    if !resp.status().is_success() {
-        return fallback;
-    }
-    let final_url = resp.url().clone();
-    let final_host = final_url.host_str().unwrap_or("").to_ascii_lowercase();
-    if !final_host.ends_with("bilibili.com") && !final_host.ends_with("b23.tv") {
-        return fallback;
-    }
-
-    let mut head_bytes = Vec::with_capacity(BILIBILI_HEAD_MAX_BYTES);
-    let _ = tokio::time::timeout(PREVIEW_TIMEOUT, async {
-        while head_bytes.len() < BILIBILI_HEAD_MAX_BYTES {
-            match resp.chunk().await {
-                Ok(Some(chunk)) => {
-                    let take = (BILIBILI_HEAD_MAX_BYTES - head_bytes.len()).min(chunk.len());
-                    head_bytes.extend_from_slice(&chunk[..take]);
-                }
-                _ => break,
-            }
-        }
-    })
-    .await;
-
-    let html = String::from_utf8_lossy(&head_bytes);
-    let title = parse_bilibili_title(&html);
-
-    let mut thumb = fallback.thumb_path;
-    if let Some(mut pic) = extract_meta_content(&html, "og:image") {
-        if pic.starts_with("//") {
-            pic = format!("https:{pic}");
-        } else if pic.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")) {
-            pic = format!("https://{}", &pic[7..]);
-        }
-        if let Ok(pic_uri) = reqwest::Url::parse(&pic) {
-            if allowed_preview_target(&pic_uri) && pic_uri
-                .host_str()
-                .is_some_and(|h| h.to_ascii_lowercase().ends_with(".hdslb.com"))
-            {
-                let key = bvid_regex()
-                    .find(final_url.as_str())
-                    .map(|m| m.as_str().to_string())
-                    .unwrap_or_else(|| hex::encode(Sha256::digest(pic.as_bytes()))[..12].to_string());
-                if let Some(dl) =
-                    download_preview_image(client, &pic, &format!("bili-{key}.jpg"), "https://www.bilibili.com/")
-                        .await
-                {
-                    thumb = Some(dl);
-                }
-            }
-        }
-    }
-
-    LinkPreview {
-        title,
-        thumb_path: thumb,
-    }
-}
 
 pub fn parse_bilibili_title(html: &str) -> Option<String> {
     let mut title = extract_meta_content(html, "og:title").or_else(|| {
