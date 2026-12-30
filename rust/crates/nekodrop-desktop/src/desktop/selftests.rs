@@ -3,11 +3,11 @@
 use super::*;
 use nekodrop_core::{
     appleid::*, device_roster::*, media_and_folders::ReceiveFolderRouter, modules::*,
-    networking::*, protocols::*, relay::*, settings::Settings, system::*, xiaomi_pairing::*,
+    networking::*, protocols::*, settings::Settings, system::*,
 };
-use nekodrop_win_platform::{ble::quickshare as qs, sandbox};
+use nekodrop_win_platform::sandbox;
 use nekodrop_win_shell::{chrome, contract::RgbaColor, ole_drop, tray};
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path};
 const NAMES: &[&str] = &[
     "localization",
     "wifi-portal",
@@ -27,18 +27,12 @@ const NAMES: &[&str] = &[
     "appleid-import",
     "appleid-signin",
     "tray-glyph",
-    "mta-receive",
-    "localsend-cancel",
-    "relay",
-    "oppo-share",
     "lan-address",
-    "quickshare",
     "protocol-host",
     "theme",
     "modules",
     "plugin",
     "module-sandbox",
-    "xiaomi",
 ];
 type Test = Result<(), Box<dyn std::error::Error>>;
 macro_rules! check {
@@ -47,16 +41,6 @@ macro_rules! check {
             return Err(concat!("failed: ", stringify!($expr)).into());
         }
     };
-}
-fn worker(protocol: &str) -> Test {
-    let path = std::env::current_exe()?.with_file_name(format!("nekodrop-{protocol}.exe"));
-    let engine=path.with_file_name("nekodrop-engine.exe");
-    let mut cmd=if !path.is_file() && engine.is_file() && matches!(protocol,"airdrop"|"localsend"|"mta"|"xiaomi"|"quickshare"){
-        let mut cmd=Command::new(engine);cmd.arg(protocol);cmd
-    }else{Command::new(path)};
-    let status=cmd.arg("--selftest").status()?;
-    check!(status.success());
-    Ok(())
 }
 fn sandbox_check(root: &Path) -> Test {
     use nekodrop_core::sandbox::{capabilities_for, derive_container_sid};
@@ -336,19 +320,6 @@ pub(super) fn run(args: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
                 );
             }
         }
-        "mta-receive" => worker("mta")?,
-        "localsend-cancel" => worker("localsend")?,
-        "relay" => {
-            let end = RelayEnd::new("localsend", "ls:abc", "My Phone");
-            let out = RelayEnd::parse(Some(&end.serialize())).ok_or("invalid relay")?;
-            check!(
-                end.same(&out) && !end.same(&RelayEnd::new("localsend", "ls:other", "My Phone"))
-            );
-        }
-        "oppo-share" => {
-            worker("mta")?;
-            check!(Relay::protocol_of("mr:1") == "mta2");
-        }
         "lan-address" => {
             let mask = prefix_to_mask(24);
             check!(mask_to_prefix(mask) == 24 && is_private_ipv4("192.168.1.2".parse()?));
@@ -357,16 +328,6 @@ pub(super) fn run(args: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
                 mask,
                 "192.168.2.5".parse()?
             ));
-        }
-        "quickshare" => {
-            let raw = qs::build_medium_advertisement(b"PC01", "Desktop", 0x94bb43d275b9);
-            let p = qs::try_parse_medium_advertisement(&raw)?;
-            check!(p.endpoint_id_hex == "50433031" && p.name == "Desktop");
-            check!(
-                qs::try_parse_advertisement_header(&qs::build_advertisement_header(&raw, true))
-                    .is_some()
-            );
-            worker("quickshare")?;
         }
         "protocol-host" => {
             let mut host = ProtocolHost::new(vec![]);
@@ -416,9 +377,9 @@ pub(super) fn run(args: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
         }
         "modules" => {
             let path = root.join("modules.json");
-            save_enabled_modules(&path, &["mta", "list"])?;
+            save_enabled_modules(&path, &["themes", "list"])?;
             let modules = load_enabled_modules(&path);
-            check!(modules.is_managed() && modules.has("mta") && modules.has("list"));
+            check!(modules.is_managed() && modules.has("themes") && modules.has("list"));
             check!(ModuleDialog::parse_value(
                 &json!({"title":"Example","text":"Confirm?","buttons":["OK"]})
             )
@@ -437,18 +398,6 @@ pub(super) fn run(args: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
             check!(!engine.allows("notify"));
         }
         "module-sandbox" => sandbox_check(root)?,
-        "xiaomi" => {
-            let mut q = XiaomiSharePairing::new();
-            q.use_name("PC");
-            q.ready("127.0.0.1", FIRST_PORT);
-            let data = q.pairing_payload("SSID", "")?;
-            check!(
-                !data.is_empty()
-                    && nekodrop_media::qr::generate_png_data_url(&data)?
-                        .starts_with("data:image/png;base64,")
-            );
-            worker("xiaomi")?;
-        }
         _ => return Err(format!("unknown test: {arg}").into()),
     }
     println!("PASS {arg}");

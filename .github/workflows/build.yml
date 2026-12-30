@@ -208,8 +208,8 @@ jobs:
         run: |
           $exe = (Resolve-Path 'rust/target/release/nekodrop.exe').Path
           $tests = @(& $exe --list-selftests | Where-Object { $_ })
-          if ($LASTEXITCODE -ne 0 -or $tests.Count -ne 30 -or @($tests | Sort-Object -Unique).Count -ne 30) {
-            throw 'Expected 30 distinct client tests'
+          if ($LASTEXITCODE -ne 0 -or $tests.Count -ne 24 -or @($tests | Sort-Object -Unique).Count -ne 24) {
+            throw 'Expected 24 distinct AirDrop client tests'
           }
           foreach ($name in $tests) {
             $p = Start-Process $exe -ArgumentList $name -NoNewWindow -PassThru
@@ -602,7 +602,19 @@ jobs:
         run: |
           $exe = 'build\stage\nekodrop.exe'
           $tests = @(& $exe --list-selftests | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-          if ($tests.Count -ne 30) { throw "only $($tests.Count) self-tests listed" }
+          if ($LASTEXITCODE -ne 0 -or $tests.Count -ne 24 -or @($tests | Sort-Object -Unique).Count -ne 24) {
+            throw "Expected 24 distinct AirDrop client tests, got $($tests.Count)"
+          }
+          $obsolete = @('--mta-receive-selftest','--localsend-cancel-selftest','--relay-selftest','--oppo-share-selftest','--quickshare-selftest','--xiaomi-selftest')
+          if (@($tests | Where-Object { $_ -in $obsolete }).Count) {
+            throw 'Legacy transport tests are still advertised by the AirDrop client'
+          }
+          $engine = (Resolve-Path 'build\stage\nekodrop-engine.exe').Path
+          foreach ($removed in 'localsend','mta','mtav1','quickshare','xiaomi','huaweishare','flclash-link') {
+            $p = Start-Process $engine -ArgumentList @($removed,'--selftest') -PassThru -NoNewWindow
+            if (-not $p.WaitForExit(15000)) { $p.Kill(); throw "Disabled applet $removed did not reject launch" }
+            if ($p.ExitCode -ne 2) { throw "Disabled applet $removed returned $($p.ExitCode) instead of 2" }
+          }
           foreach ($t in $tests) {
             $p = Start-Process $exe -ArgumentList $t -PassThru -NoNewWindow
             if (-not $p.WaitForExit(180000)) { $p.Kill(); throw "$t hung" }
