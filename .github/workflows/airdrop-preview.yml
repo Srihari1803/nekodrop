@@ -1,0 +1,22 @@
+# Preview only: no production release and no inherited signing secrets.
+name: AirDrop Windows preview
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/airdrop-only-rea]
+    paths:
+      - '.github/workflows/airdrop-preview.yml'
+      - '.github/workflows/build.yml'
+      - 'installer/**'
+      - 'scripts/build-installer.ps1'
+      - 'scripts/build-rust-client.ps1'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: airdrop-preview-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  preview:
+    if: github.ref == 'refs/heads/feature/airdrop-only-rea'
+    uses: ./.github/workflows/build.yml
