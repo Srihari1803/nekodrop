@@ -507,172 +507,27 @@ impl StoreCatalog {
             out.push(entry);
         }
     }
-    pub async fn download_experiment(v:&Value)->Option<Vec<u8>>{
-        let url=v["download"].as_str()?;
-        if !is_https_url(url){return None}
-        let http=updater::build_http_client(Duration::from_secs(20),"nekodrop-store").ok()?;
-        let data=fetch_bounded_bytes(&http,url,true,32768).await?;
-        Self::verify_bytes_sha256(&data,v["sha256"].as_str()?).then_some(data)
-    }
-    /// Testable variant of [`Self::load`] allowing custom base URLs.
+    // Modified 2026-12-30: disable remote store operations.
+    pub async fn download_experiment(_v: &Value) -> Option<Vec<u8>> { None }
     pub async fn load_with_base(
-        sources: &[String],
-        raw_base: &str,
-        api_base: &str,
+        _sources: &[String], _raw_base: &str, _api_base: &str,
     ) -> (Vec<StoreEntry>, Vec<ThemeEntry>, Vec<String>) {
-        Self::load_collect(sources,raw_base,api_base,&mut vec![]).await
+        (vec![], vec![], vec!["Online store disabled by privacy policy".into()])
     }
-    pub async fn load_collect(sources:&[String],raw_base:&str,api_base:&str,experiments:&mut Vec<Value>)->(Vec<StoreEntry>,Vec<ThemeEntry>,Vec<String>){
-        let mut seen_repos = HashSet::new();
-        let mut repos = Vec::new();
-        for s in sources {
-            if let Some(norm) = Self::normalize_repo(s) {
-                if seen_repos.insert(norm.to_ascii_lowercase()) {
-                    repos.push(norm);
-                }
-            }
-        }
-
-        let mut entries = Vec::new();
-        let mut themes = Vec::new();
-        let mut problems = Vec::new();
-        let Ok(http) = updater::build_http_client(Duration::from_secs(20), "nekodrop-store") else {
-            problems.push(L::t("store.online.unreachable"));
-            return (entries, themes, problems);
-        };
-
-        let raw_prefix = raw_base.trim_end_matches('/');
-        let api_prefix = api_base.trim_end_matches('/');
-
-        let index_url = format!("{raw_prefix}/{}/main/index.json", Self::OFFICIAL_REPO);
-        let sig_url = format!("{raw_prefix}/{}/main/index.json.sig", Self::OFFICIAL_REPO);
-        let index = fetch_small_bytes(&http, &index_url, true).await;
-        let sig = fetch_small_bytes(&http, &sig_url, true).await;
-
-        match (index, sig) {
-            (None, _) => problems.push(L::t("store.online.unreachable")),
-            (Some(_), None) => problems.push(L::t("store.online.badSignature")),
-            (Some(idx), Some(sig_bytes)) => {
-                let sig_text = String::from_utf8_lossy(&sig_bytes);
-                if !Self::verify(&idx, &sig_text, None) {
-                    problems.push(L::t("store.online.badSignature"));
-                } else {
-                    let text = String::from_utf8_lossy(&idx);
-                    Self::experiment_entries(&text, Self::OFFICIAL,experiments);
-                    match Self::parse_index(&text, Self::OFFICIAL, true, &mut problems) {
-                        Ok(parsed) => entries.extend(parsed),
-                        Err(e) => problems.push(e.to_string()),
-                    }
-                    match Self::parse_themes(&text, Self::OFFICIAL, true, &mut problems) {
-                        Ok(parsed) => themes.extend(parsed),
-                        Err(e) => problems.push(e.to_string()),
-                    }
-                }
-            }
-        }
-
-        for repo in repos {
-            let catalog_url = format!("{raw_prefix}/{repo}/HEAD/index.json");
-            if let Some(catalog) = fetch_small_bytes(&http, &catalog_url, true).await {
-                let text = String::from_utf8_lossy(&catalog);
-                Self::experiment_entries(&text,&repo,experiments);
-                match Self::parse_index(&text, &repo, false, &mut problems) {
-                    Ok(parsed) => {
-                        for e in parsed {
-                            if !entries.iter().any(|x| x.manifest.id == e.manifest.id) {
-                                entries.push(e);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        problems.push(format!("{repo}: {e}"));
-                        continue;
-                    }
-                }
-                if let Ok(parsed_themes) = Self::parse_themes(&text, &repo, false, &mut problems) {
-                    for t in parsed_themes {
-                        if !themes.iter().any(|x| x.id == t.id) {
-                            themes.push(t);
-                        }
-                    }
-                }
-                continue;
-            }
-
-            let plugin_url = format!("{raw_prefix}/{repo}/HEAD/plugin.json");
-            let Some(plugin_bytes) = fetch_small_bytes(&http, &plugin_url, true).await else {
-                problems.push(L::f("store.online.notModule", &[&repo]));
-                continue;
-            };
-            let release_url = format!("{api_prefix}/repos/{repo}/releases/latest");
-            let Some(release_bytes) = fetch_small_bytes(&http, &release_url, false).await else {
-                problems.push(L::f("store.online.noRelease", &[&repo]));
-                continue;
-            };
-            let plugin_text = String::from_utf8_lossy(&plugin_bytes);
-            let release_text = String::from_utf8_lossy(&release_bytes);
-            match Self::parse_module_repo(&repo, &plugin_text, &release_text) {
-                Ok(entry) => {
-                    if !entries.iter().any(|x| x.manifest.id == entry.manifest.id) {
-                        entries.push(entry);
-                    }
-                }
-                Err(e) => problems.push(e.to_string()),
-            }
-        }
-
-        (entries, themes, problems)
+    pub async fn load_collect(
+        _sources: &[String], _raw_base: &str, _api_base: &str, experiments: &mut Vec<Value>,
+    ) -> (Vec<StoreEntry>, Vec<ThemeEntry>, Vec<String>) {
+        experiments.clear();
+        (vec![], vec![], vec!["Online store disabled by privacy policy".into()])
     }
-
-    /// Downloads a plugin package into `folder`, verifies size and SHA-256, and returns its path.
     pub async fn download_entry(
-        entry: &StoreEntry,
-        folder: &Path,
-        progress: Option<&(dyn Fn(u8) + Send + Sync)>,
-    ) -> Option<PathBuf> {
-        let dest = folder.join(format!("{}-{}.nekoplugin", entry.manifest.id, entry.manifest.version));
-        download_verified_package(
-            &entry.download,
-            &dest,
-            &entry.sha256,
-            entry.size,
-            Self::MAX_PACKAGE_BYTES,
-            progress,
-        )
-        .await
-    }
-
-    /// Downloads a theme package into `folder`, verifies size and SHA-256, and returns its path.
+        _entry: &StoreEntry, _folder: &Path, _progress: Option<&(dyn Fn(u8) + Send + Sync)>,
+    ) -> Option<PathBuf> { None }
     pub async fn download_theme(
-        entry: &ThemeEntry,
-        folder: &Path,
-        progress: Option<&(dyn Fn(u8) + Send + Sync)>,
-    ) -> Option<PathBuf> {
-        let dest = folder.join(format!("{}.nekotheme", entry.id));
-        download_verified_package(
-            &entry.download,
-            &dest,
-            &entry.sha256,
-            entry.size,
-            Self::MAX_THEME_PACK_BYTES,
-            progress,
-        )
-        .await
-    }
+        _entry: &ThemeEntry, _folder: &Path, _progress: Option<&(dyn Fn(u8) + Send + Sync)>,
+    ) -> Option<PathBuf> { None }
+    pub async fn fetch_theme_preview(_entry: &ThemeEntry) -> Option<Vec<u8>> { None }
 
-    /// Fetches a theme's preview image (bounded strictly to <= 2 MiB).
-    pub async fn fetch_theme_preview(entry: &ThemeEntry) -> Option<Vec<u8>> {
-        if entry.preview.is_empty() {
-            return None;
-        }
-        let http = updater::build_http_client(Duration::from_secs(20), "nekodrop-store").ok()?;
-        let bytes = fetch_bounded_bytes(&http, &entry.preview, true, 2 * 1024 * 1024).await?;
-        if bytes.is_empty() {
-            None
-        } else {
-            Some(bytes)
-        }
-    }
 }
 
 async fn fetch_small_bytes(http: &reqwest::Client, url: &str, mirrors: bool) -> Option<Vec<u8>> {
