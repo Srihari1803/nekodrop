@@ -338,7 +338,7 @@ fn activate(app: &AppHandle, args: Vec<String>) {
                 let _ = open(app, "settings", Some("updates"));
                 return;
             }
-            "folder" => {
+            "folder" | "inbox" => {
                 run("open_save_folder", Value::Null);
                 return;
             }

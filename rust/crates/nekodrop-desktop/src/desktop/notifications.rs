@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Transfer notification policy. Keep activation IDs tied to the saved record,
-//! never to a URL or file name supplied by the external protocol handler.
+//! Transfer notification policy. Completion toasts must not retain received
+//! file names, URLs, sender identities, previews, or absolute paths.
 use super::*;
 use nekodrop_core::media_and_folders::MediaTypes;
-use nekodrop_media::preview::{self, LinkPreview};
+use nekodrop_media::preview;
 use nekodrop_win_shell::{contract::ToastPayload, toast::show_toast};
 
 pub(super) fn link(msg: &Value, paths: &[String], trusted: bool) -> String {
@@ -68,117 +68,18 @@ pub(super) fn icon(protocol: &str, msg: &Value) -> Option<PathBuf> {
     None
 }
 
-fn media_path(item: &TransferRecord) -> Option<PathBuf> {
-    let valid = |p: &&Path| !p.is_symlink() && p.is_file();
-    let mut paths = item.paths.iter().map(Path::new).filter(valid);
-    paths
-        .clone()
-        .find(|p| MediaTypes::is_image(p))
-        .or_else(|| paths.find(|p| MediaTypes::is_video(p)))
-        .map(Path::to_owned)
-}
-
-fn payload(
-    item: &TransferRecord,
-    token: String,
-    folder: PathBuf,
-    preview: LinkPreview,
-) -> ToastPayload {
-    let link = item.is_link();
-    let title = L::f(
-        if link {
-            "done.receivedLink"
-        } else {
-            "done.received"
-        },
-        &[&item.peer],
-    );
-    let count = item.paths.len();
-    if !link && count == 0 {
-        return ToastPayload::Done {
-            id: token,
-            title,
-            body: L::f("done.savedTo", &[&folder.display()]),
-            folder: Some(folder),
-        };
-    }
-    let subtitle = preview
-        .title
-        .as_ref()
-        .map(|_| TransferHistory::short_url_label(&item.url));
-    let body = if link {
-        preview.title.unwrap_or_else(|| item.url.clone())
-    } else if count > 1 {
-        L::f("send.summary", &[&item.name, &count, &(count - 1)])
-    } else if item.bytes > 0 {
-        format!(
-            "{} · {}",
-            item.name,
-            TransferRecord::format_bytes(item.bytes)
-        )
-    } else {
-        item.name.clone()
-    };
-    ToastPayload::Received {
+fn received_payload(token: String) -> ToastPayload {
+    ToastPayload::Inbox {
         id: token,
-        title,
-        body,
-        folder,
-        record_id: Some(item.id.clone()),
-        hero_image_path: preview.thumb_path,
-        is_link: link,
-        // GPUI persists all batch paths together in one history record.
-        batch_id: None,
-        subtitle,
-        open_link_label: L::t("toast.openLink"),
-        copy_link_label: L::t("toast.copyLink"),
-        copy_label: L::t("toast.copy"),
+        title: L::t("main.received"),
         open_folder_label: L::t("main.openFolder"),
     }
 }
 
-pub(super) fn received(
-    item: TransferRecord,
-    token: String,
-    folder: PathBuf,
-    icon: Option<PathBuf>,
-    trusted: bool,
-) {
-    tokio::spawn(async move {
-        let mut result = LinkPreview {
-            title: None,
-            thumb_path: icon,
-        };
-        if trusted && item.is_link() {
-            if let Ok(found) = tokio::time::timeout(
-                preview::PREVIEW_TIMEOUT,
-                preview::try_fetch_link_preview(&item.url, result.thumb_path.as_deref()),
-            )
-            .await
-            {
-                result = found;
-            }
-        } else if trusted {
-            if let Some(path) = media_path(&item) {
-                if MediaTypes::is_toast_previewable(&path) {
-                    result.thumb_path = Some(path);
-                } else if result.thumb_path.is_none() || MediaTypes::is_video(&path) {
-                    #[cfg(windows)]
-                    if let Ok(Ok(thumb)) = tokio::time::timeout(
-                        std::time::Duration::from_secs(2),
-                        tokio::task::spawn_blocking(move || {
-                            preview::shell_thumbnail(&path, MediaTypes::is_video(&path))
-                        }),
-                    )
-                    .await
-                    {
-                        result.thumb_path = thumb.or(result.thumb_path);
-                    }
-                }
-            }
-        }
-        let _ = show_toast(&payload(&item, token, folder, result));
-    });
+pub(super) fn received(token: String) {
+    // No remote link-preview requests, thumbnail generation, or history lookup.
+    // The only activation target is the user's configured receive directory.
+    let _ = show_toast(&received_payload(token));
 }
 
 pub(super) fn done(id: &str, title: String, body: String, folder: Option<PathBuf>) {
@@ -214,93 +115,29 @@ mod tests {
     }
 
     #[test]
-    fn stored_shortcut_becomes_an_actionable_link_without_urls_field() {
+    fn stored_shortcut_is_still_available_locally_without_a_network_preview() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("video.url");
-        std::fs::write(
-            &path,
-            "[InternetShortcut]\r\nURL=https://b23.tv/example\r\n",
-        )
-        .unwrap();
+        std::fs::write(&path, "[InternetShortcut]\r\nURL=https://example.org/private\r\n").unwrap();
         let paths = vec![path.to_string_lossy().into_owned()];
         let msg = json!({"names":["video.url"]});
         assert_eq!(link(&msg, &paths, false), "");
-        let url = link(&msg, &paths, true);
-        assert_eq!(url, "https://b23.tv/example");
-        let row = TransferRecord {
-            id: "row".into(),
-            paths,
-            url,
-            ..Default::default()
-        };
-        let cover = dir.path().join("预览 #.jpg");
-        std::fs::write(&cover, b"fixture").unwrap();
-        let preview = LinkPreview {
-            title: Some("A & B".into()),
-            thumb_path: Some(cover),
-        };
-        let (xml, _, clear) =
-            build_toast_xml(&payload(&row, "offer".into(), dir.path().into(), preview));
-        assert_eq!(clear.as_deref(), Some("ask-offer"));
-        for value in [
-            "placement=\"hero\"",
-            "%20%23.jpg",
-            "A &amp; B",
-            "b23.tv/example",
-            "nekodrop:openurl?id=row",
-            "nekodrop:copy?id=row",
-        ] {
-            assert!(xml.contains(value), "{xml}");
-        }
-        let (fallback, _, _) = build_toast_xml(&payload(
-            &row,
-            "offer".into(),
-            dir.path().into(),
-            LinkPreview::default(),
-        ));
-        assert!(fallback.contains("https://b23.tv/example") && fallback.contains("openurl?id=row"));
+        assert_eq!(link(&msg, &paths, true), "https://example.org/private");
+        assert_eq!(copy_text(&paths, &link(&msg, &paths, true), true).as_deref(),
+                   Some("https://example.org/private"));
         std::fs::write(&path, "[InternetShortcut]\nURL=file:///C:/secret").unwrap();
-        assert!(link(&msg, &row.paths, true).is_empty());
+        assert!(link(&msg, &paths, true).is_empty());
     }
 
     #[test]
-    fn batch_uses_photo_and_file_actions_not_link_actions() {
-        let dir = tempfile::tempdir().unwrap();
-        let photo = dir.path().join("photo.JPG");
-        let movie = dir.path().join("movie.MOV");
-        std::fs::write(&photo, b"fixture").unwrap();
-        std::fs::write(&movie, b"fixture").unwrap();
-        let mut row = TransferRecord {
-            id: "row".into(),
-            name: "movie.MOV".into(),
-            paths: vec![movie.display().to_string(), photo.display().to_string()],
-            ..Default::default()
-        };
-        assert_eq!(media_path(&row), Some(photo));
-        let preview = LinkPreview {
-            title: None,
-            thumb_path: media_path(&row),
-        };
-        let (xml, _, _) =
-            build_toast_xml(&payload(&row, "offer".into(), dir.path().into(), preview));
-        assert!(
-            xml.contains("placement=\"hero\"")
-                && xml.contains("copy?id=row")
-                && xml.contains("folder?path=")
-        );
-        assert!(!xml.contains("openurl"));
-        row.paths.pop();
-        assert_eq!(media_path(&row), Some(movie));
-        row.paths.clear();
-        assert!(matches!(
-            payload(
-                &row,
-                "offer".into(),
-                dir.path().into(),
-                LinkPreview::default()
-            ),
-            ToastPayload::Done { .. }
-        ));
+    fn completion_toast_contains_only_a_fixed_inbox_action() {
+        let (xml, tag, clear) = build_toast_xml(&received_payload("offer".into()));
+        assert_eq!(clear.as_deref(), Some("ask-offer"));
+        assert_eq!(tag.as_deref(), Some("received"));
+        assert!(xml.contains("nekodrop:inbox"));
+        for value in ["file://", "https://", "openurl?", "copy?", "folder?path=", "placement=\"hero\""] {
+            assert!(!xml.contains(value), "{xml}");
+        }
     }
 }
 

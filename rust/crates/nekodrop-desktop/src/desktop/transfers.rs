@@ -166,7 +166,6 @@ struct Incoming {
     meter: Meter,
     receiving: bool,
     token: String,
-    icon: Option<PathBuf>,
     deferred: Option<ToastPayload>,
     /// The "Always accept" entry for this sender, if its Apple ID was verified.
     always: Option<String>,
@@ -732,7 +731,7 @@ impl Transfers {
             self.incoming.insert(id.into(), Incoming {
                 protocol: "airdrop".into(), what: L::t("what.some"), total: 0,
                 progress: 0., meter: Meter::default(), receiving: true,
-                icon: None, deferred: None, token: Uuid::new_v4().to_string(), always: None,
+                deferred: None, token: Uuid::new_v4().to_string(), always: None,
             });
             self.receive_row("airdrop", msg, "AirDrop", "");
         } else if let Some(req) = self.peers.iter().filter(|p| p.protocol == "airdrop")
@@ -938,7 +937,6 @@ impl Transfers {
                         progress: 0.,
                         meter: Meter::default(),
                         receiving: auto || !waits,
-                        icon,
                         deferred,
                         token,
                         always,
@@ -1138,7 +1136,6 @@ impl Transfers {
                         ..Default::default()
                     };
                     let token = req.token.clone();
-                    let icon = req.icon.clone();
                     if let Err(error) = record(core, item.clone()) {
                         self.clear_request(id);
                         return Err(error);
@@ -1168,7 +1165,7 @@ impl Transfers {
                             notifications::done(&token, L::t("mta.relay.noTargetTitle"),
                                 L::f("mta.relay.noTargetBody", &[&item.peer]), Some(folder));
                         } else {
-                            notifications::received(item, token, folder, icon, trusted);
+                            notifications::received(token);
                         }
                     }
                 } else if !self.foreground && !cfg!(test) && field(msg, "reason") != "cancelled" {

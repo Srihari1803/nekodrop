@@ -503,6 +503,10 @@ fn resolve_action(uri: &str, history: &[TransferRecord], inbox: &std::path::Path
             Some(ToastAction::Answer(id, accept, accept && param("always").as_deref()==Some("1")))
         }
         "update" => Some(ToastAction::Update),
+        "inbox" if query.is_empty() => {
+            let dir = super::pages::shell_display_path(inbox);
+            (dir.is_absolute() && dir.is_dir()).then_some(ToastAction::Folder(dir))
+        }
         "openurl" | "copy" => {
             let id = param("id").filter(|id| !id.is_empty())?;
             let row = history.iter().find(|r| r.id == id && r.is_received() && !r.failed())?;
@@ -659,6 +663,8 @@ mod activation_tests {
     fn copy_keeps_every_path_and_folder_is_scoped() {
         let folder = tempfile::tempdir().unwrap();
         let row = TransferRecord { id: "files".into(), paths: vec!["1.jpg".into(),"2.mov".into()], ..Default::default() };
+        assert_eq!(resolve_action("nekodrop:inbox", &[], folder.path()), Some(ToastAction::Folder(folder.path().into())));
+        assert_eq!(resolve_action("nekodrop:inbox?path=C%3A%5CWindows", &[], folder.path()), None);
         let uri = format!("nekodrop:folder?path={}",folder.path().display());
         assert_eq!(resolve_action(&uri, &[], folder.path()), Some(ToastAction::Folder(folder.path().into())));
         assert_eq!(resolve_action("nekodrop:copy?id=files",std::slice::from_ref(&row),folder.path()),Some(ToastAction::Copy(row)));

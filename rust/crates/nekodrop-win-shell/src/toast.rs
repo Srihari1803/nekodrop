@@ -178,6 +178,17 @@ pub fn build_toast_xml(payload: &ToastPayload) -> (String, Option<String>, Optio
             );
             (xml, None, Some(format!("ask-{id}")))
         }
+        ToastPayload::Inbox { id, title, open_folder_label } => {
+            let xml = format!(
+                "<toast launch=\"nekodrop:inbox\" activationType=\"protocol\">\n\
+                 <visual><binding template=\"ToastGeneric\"><text>{}</text></binding></visual>\n\
+                 <actions><action content=\"{}\" arguments=\"nekodrop:inbox\" activationType=\"protocol\"/></actions>\n\
+                 </toast>",
+                xml_escape(title), xml_escape(open_folder_label),
+            );
+            // Replace the previous generic completion instead of accumulating them.
+            (xml, Some("received".into()), Some(format!("ask-{id}")))
+        }
         ToastPayload::Received {
             id,
             title,

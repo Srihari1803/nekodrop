@@ -737,6 +737,12 @@ pub enum ToastPayload {
         body: String,
         folder: Option<PathBuf>,
     },
+    /// Privacy-first completion: no peer, file, URL, preview, or path.
+    Inbox {
+        id: String,
+        title: String,
+        open_folder_label: String,
+    },
     Received {
         id: String,
         title: String,
