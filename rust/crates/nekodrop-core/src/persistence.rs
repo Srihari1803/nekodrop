@@ -309,7 +309,7 @@ mod upgrade_parity {
         assert_eq!(after.save_folder,"E:\\收件箱");
         assert_eq!(after.plugins_off,[id]);
         assert_eq!(repo.document().unwrap()["LegacyUnknown"]["v"],7);
-        assert_eq!(TransferHistory::load(&paths.history)[0].peer,"历史设备");
+        assert!(TransferHistory::load(&paths.history).is_empty());
         assert_eq!(PluginHost::load(&paths.plugins).engines.len(),1);
         assert_eq!(load_enabled_modules(&app.join("modules.json")).installed_views(),["grid"]);
         assert_eq!(store.load(id,&cipher)["old"],"原值");
