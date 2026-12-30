@@ -621,11 +621,10 @@ impl AppleIdSession {
         out
     }
 
-    pub fn export_log(out_dir: &Path, dest_path: &Path) -> std::io::Result<()> {
-        let log_path = out_dir.join("appleid.log");
-        let raw = fs::read_to_string(&log_path).unwrap_or_default();
-        let redacted = Self::redact_log(&raw);
-        fs::write(dest_path, redacted.as_bytes())
+    // Modified 2026-12-30: do not export potentially sensitive authentication logs.
+    pub fn export_log(_out_dir: &Path, _dest_path: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,
+            "Apple ID diagnostic export disabled by privacy policy"))
     }
 
     /// Moves `adi*.pb` into a timestamped backup folder when none was modified in the last 10 minutes.
