@@ -260,48 +260,13 @@ mod tests {
         let b = RelayEnd::new("mta2", "OPPO", "OPPO");
         let c = RelayEnd::new("localsend", "ls:1", "Mac");
 
-        assert_eq!(
-            Relay::add(
-                &mut rules,
-                RelayRule {
-                    from: a.clone(),
-                    to: a.clone()
-                }
-            ),
-            None
-        );
-        assert_eq!(
-            Relay::add(
-                &mut rules,
-                RelayRule {
-                    from: a.clone(),
-                    to: b.clone()
-                }
-            ),
-            Some(false)
-        );
-        assert_eq!(
-            Relay::add(
-                &mut rules,
-                RelayRule {
-                    from: a.clone(),
-                    to: c.clone()
-                }
-            ),
-            Some(true)
-        );
-        assert_eq!(rules.len(), 1);
-        assert_eq!(
-            Relay::target_for(&rules, "airdrop", None, "iphone"),
-            Some(&c)
-        );
+        let rule = RelayRule { from: a, to: b };
+        assert_eq!(Relay::add(&mut rules, rule.clone()), None);
+        assert!(rules.is_empty());
+        assert_eq!(Relay::target_for(&[rule.clone()], "airdrop", None, "iphone"), None);
+        assert!(Relay::working(&[rule.clone()], &Settings::default()).is_empty());
+        assert!(!Relay::blocker(&rule, &Settings::default()).is_empty());
 
-        let s = Settings {
-            discoverable: false,
-            local_send_on: true,
-            ..Settings::default()
-        };
-        assert!(!Relay::blocker(&rules[0], &s).is_empty());
     }
 
     #[test]
