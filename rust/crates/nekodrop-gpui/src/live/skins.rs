@@ -124,7 +124,7 @@ impl Desktop {
     }
     fn themes_enabled(&self) -> bool {
         self.core.paths().plugins.parent().is_some_and(|root| {
-            load_enabled_modules(&root.join("modules.json")).has(Modules::THEMES)
+            load_airdrop_enabled_modules(&root.join("modules.json")).has(Modules::THEMES)
         })
     }
     pub(super) fn themes(&self) -> Vec<Value> {

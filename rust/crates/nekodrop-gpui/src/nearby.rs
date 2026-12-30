@@ -121,6 +121,21 @@ impl Ui {
                     L::t("radar.waitingServiceHint"),
                 )
             };
+            if self.mode == 2 && h >= 126. {
+                let (title, hint) = if let Some(issue) = self.state.airdrop_issue {
+                    (L::t("pill.airPaused"), L::t(issue))
+                } else {
+                    (title, hint)
+                };
+                // A calm, centered search state for the sharing grid. No
+                // animation or new polling is needed to show discovery.
+                let y = h / 2.;
+                return d
+                    .child(parts::halo(Part::Avatar, w / 2., y - 25., 27., TINT))
+                    .child(icon(w / 2., y - 25., "\u{e721}", 23., TEAL))
+                    .child(strong(center(w / 2., y + 23., w - 24., title, 15., INK)))
+                    .child(center(w / 2., y + 44., w - 24., hint, 12., SUB));
+            }
             return d
                 .child(strong(center(w / 2., h - 42., w, title, 13., INK)))
                 .child(center(w / 2., h - 23., w, hint, 12., SUB));
@@ -375,7 +390,7 @@ impl Ui {
                 } else {
                     (0., i as f32 * list_stride, w, list_h)
                 };
-                let mut row = panel(x, y + 4.*(1.-enter), width, height, 8., if waiting { TINT } else { CARD })
+                let mut row = panel(x, y + 4.*(1.-enter), width, height, if grid { 12. } else { 8. }, if waiting { TINT } else { CARD })
                     .border_color(rgb(if waiting { TEAL } else { EDGE }))
                     .restyle(Part::Card)
                     .opacity(if unsupported && !incoming && !busy { 0.75 * enter } else { enter });
@@ -384,17 +399,17 @@ impl Ui {
                 }
                 let a = if grid { width / 2. } else { 30. };
                 let avatar_y = if grid {
-                    if height < 136. { 24. } else { 29. }
+                    if height < 136. { 28. } else { 32. }
                 } else {
                     height * 0.5 - 1.
                 };
                 row = row
-                    .child(parts::halo(Part::Avatar, a, avatar_y, 18.*(0.9+0.1*enter), if unsupported { BG } else { TINT }))
-                    .child(icon(a, avatar_y, glyph, 15.*(0.9+0.1*enter), if unsupported { SUB } else { TEAL }));
+                    .child(parts::halo(Part::Avatar, a, avatar_y, (if grid { 23. } else { 18. }) * (0.9+0.1*enter), if unsupported { BG } else { TINT }))
+                    .child(icon(a, avatar_y, glyph, (if grid { 20. } else { 15. }) * (0.9+0.1*enter), if unsupported { SUB } else { TEAL }));
                 if grid {
                     let name_y = avatar_y + if height < 136. { 30. } else { 33. };
                     let status_y = name_y + if height < 136. { 17. } else { 20. };
-                    if p["isDefault"]==true {row=row.child(default_badge(a+13.,avatar_y - 13.));}
+                    if p["isDefault"]==true {row=row.child(default_badge(a+17.,avatar_y - 17.));}
                     row = row
                         .child(strong(center(a, name_y, width - 8., name, 13., INK)))
                         .child(numeric(center(a, status_y, width - 8., status, 12., color)))
@@ -421,7 +436,7 @@ impl Ui {
                             color,
                         )))
                 }
-                let by = if grid { height - 42. } else { height * 0.5 - 14. };
+                let by = if grid { height - 34. } else { height * 0.5 - 14. };
                 if waiting {
                     if grid {
                         let gap = 6.;
@@ -452,7 +467,7 @@ impl Ui {
                     row = row.child(icon(if grid { a } else { width - 36. },
                         by + 12., "\u{e73e}", 15., GREEN))
                 } else if !incoming && !unsupported {
-                    let send_w = if grid { (width - 16.).clamp(48., 64.) } else { 64. };
+                    let send_w = if grid { (width - 22.).clamp(48., 88.) } else { 64. };
                     row = row.child(button(
                         if grid { a - send_w * 0.5 } else { width - 75. }, by, send_w, 26.,
                         nekodrop_core::l10n::L::t("dev.send"), false,

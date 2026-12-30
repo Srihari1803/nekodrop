@@ -1259,10 +1259,8 @@ impl Ui {
         let inset=if tiles{0.}else{2.};
         let stage=stage.child(self.stage(width-2.*side-inset,h-inset,win,cx));
         let recent:Vec<_>=self.records.iter().filter(|r|r.sent==(self.tab==1)).take(3).collect();
-        let mut nearby_block = at(0., nearby_y, width, nearby_h)
-            .child(at(side,0.,180.,stage_top).flex().items_center().gap(px(7.))
-                .child(label(L::t("main.nearby"),14.,INK).font_weight(FontWeight::MEDIUM))
-                .when(n>0,|v|v.child(numeric(label(n.to_string(),12.,SUB)))));
+        let sharing_window = !send && self.state.finder_installed;
+        let sharing_space = if sharing_window { 38. } else { 0. };
         let views: &[usize] = if self.demo || self.live.is_none() {
             &[0, 1, 2]
         } else {
@@ -1278,10 +1276,22 @@ impl Ui {
         let add_x = width - 32. - paste_w - add_w;
         let copy_w = (add_x - 76.).max(1.);
         let clear_w = (measure(&L::t("main.clear"))+5.).max(40.);
-        let icons_only = 2.*side + measure(&L::t("main.nearby"))*1.2 + 48. + needed*views.len() as f32 > width;
+        let icons_only = 2.*side + sharing_space + measure(&L::t("main.nearby"))*1.2 + 48. + needed*views.len() as f32 > width;
         let slot_w = if icons_only {34.} else {needed};
-        let strip_width = 8. + slot_w * views.len() as f32;
-        let strip_x = width - side - strip_width;
+        let strip_width = if views.len() > 1 { 8. + slot_w * views.len() as f32 } else { 0. };
+        let strip_x = width - side - sharing_space - strip_width;
+        let title_width = (strip_x - side - 6.).max(1.).min(180.);
+        let mut nearby_block = at(0., nearby_y, width, nearby_h)
+            .child(at(side,0.,title_width,stage_top).flex().items_center().gap(px(7.)).overflow_hidden()
+                .child(label(L::t("main.nearby"),14.,INK).font_weight(FontWeight::MEDIUM).min_w_0().truncate())
+                .when(n>0,|v|v.child(numeric(label(n.to_string(),12.,SUB)).flex_none())));
+        if sharing_window {
+            nearby_block = nearby_block.child(click(
+                panel(width - side - 32., stage_top / 2. - 15., 32., 30., 8., CARD)
+                    .child(icon(16., 15., "\u{e8a7}", 14., TEAL)),
+                96020, cx, |s, _, cx| finder::open(s, cx),
+            ).aria_label(L::t("set.finderLook")));
+        }
         if views.len() > 1 {
             let slot=views.iter().position(|&v|v==self.mode).unwrap_or(0);
             let x=motion::slide(win,cx,"view-selection",slot_w*slot as f32,self.still);

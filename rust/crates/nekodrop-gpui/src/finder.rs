@@ -1,17 +1,33 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// app/client/FinderWindow.xaml — the "完全像 Finder" window (Settings.FinderLook):
-// 620x400, resizable down to 520x320, a 36px macOS title bar with three traffic
-// lights on the left and the centred title cluster (add files · clear staged ·
-// staged count), over the peer grid RadarView.FinderMode paints as the whole
-// body — no history row, no file list, no status bar. Dropping files on the
-// window stages them (FinderWindow.xaml.cs Window_PreviewDrop) and closing the
-// window drops the staged batch (FinderWindow.xaml.cs: Closed => Files.Clear()).
+// Dedicated NekoDrop sharing window: a roomy device grid, file staging and
+// current receiving policy. Keep the compatibility setting/module IDs.
 use super::*;
 
-const HEAD: f32 = 36.;
-const DOT_CLOSE: u32 = 0xff5f57;
-const DOT_MIN: u32 = 0xfebc2e;
-const DOT_ZOOM: u32 = 0x28c840;
+const HEAD: f32 = 44.;
+const SECTION: f32 = 46.;
+const FOOT: f32 = 100.;
+const PAD: f32 = 20.;
+const CAPTION: f32 = 42.;
+
+#[derive(Clone, Copy)]
+struct SharingLayout {
+    body_y: f32,
+    body_w: f32,
+    body_h: f32,
+    footer_y: f32,
+}
+impl SharingLayout {
+    fn new(width: f32, height: f32) -> Self {
+        let body_y = HEAD + SECTION;
+        let footer_y = (height - FOOT).max(body_y);
+        Self {
+            body_y,
+            body_w: (width - 2. * PAD).max(0.),
+            body_h: (footer_y - body_y - 10.).max(0.),
+            footer_y,
+        }
+    }
+}
 
 /// Window entity of the Finder window. The peer body is drawn by the shared
 /// radar view (`Ui::nearby`) through a headless `Ui` clone: gpui offers no way
@@ -22,24 +38,6 @@ pub struct Finder {
     parent: Ui,
     live: Option<live::Live>,
     _sync: Subscription,
-}
-
-/// The title cluster is centred as one run of controls, so its width has to be
-/// the shaped width of the title itself (views.css:1422 caps it at 100% - 180px).
-fn measure(w: &Window, text: &str, size: f32, weight: FontWeight) -> f32 {
-    let mut style = w.text_style();
-    style.font_family = ui_face().into();
-    style.font_weight = weight;
-    let line = w
-        .text_system()
-        .shape_line(text.to_owned().into(), px(size), &[style.to_run(text.len())], None);
-    f32::from(line.width)
-}
-
-/// Left edge of the centred title cluster. WPF centres the StackPanel holding
-/// the title and its buttons; the traffic lights stop it running into the dots.
-fn cluster_left(width: f32, cluster: f32) -> f32 {
-    ((width - cluster) / 2.).max(70.)
 }
 
 /// Opens the Finder window (FinderWindow.xaml.cs:41 opens it from the settings
@@ -76,7 +74,7 @@ pub fn open(parent: &Ui, cx: &mut App) {
     state.quick_popup = None;
     state.mode = 2;
     let owner = parent.clone();
-    let (target, scale, _) = placement::target(620., 400., false);
+    let (target, scale, _) = placement::target(760., 520., false);
     let bounds = Bounds::new(
         point(
             px(target.left as f32 / scale),
@@ -95,7 +93,7 @@ pub fn open(parent: &Ui, cx: &mut App) {
             kind: WindowKind::Normal,
             is_resizable: true,
             is_minimizable: true,
-            window_min_size: Some(size(px(520.), px(320.))),
+            window_min_size: Some(size(px(560.), px(380.))),
             ..Default::default()
         },
         move |win, cx| {
@@ -164,28 +162,24 @@ impl Render for Finder {
         let size = w.viewport_size();
         let width = f32::from(size.width);
         let height = f32::from(size.height);
-        let staged = self.ui.read(cx).state.files.len();
-        let count = staged.to_string();
-        let title = nekodrop_core::l10n::L::t("send.title");
-        let middle = HEAD / 2.;
-        let title_w = measure(w, &title, 13., FontWeight::SEMIBOLD);
-        let badge_w = if staged > 0 {
-            measure(w, &count, 9., FontWeight::SEMIBOLD).max(6.) + 8.
-        } else {
-            0.
-        };
-        let cluster = title_w
-            + 4.
-            + 20.
-            + if staged > 0 {
-                2. + 16. + 4. + badge_w
+        let layout = SharingLayout::new(width, height);
+        let (staged, devices, receive, receiving) = {
+            let ui = self.ui.read(cx);
+            let enabled = !ui.offline && ui.options.first() != Some(&false);
+            let receiving = enabled && ui.state.version > 0 && ui.state.airdrop_issue.is_none();
+            let receive = if !enabled {
+                L::t("recv.off")
+            } else if ui.state.version == 0 {
+                L::t("status.starting")
+            } else if ui.state.airdrop_issue.is_some() {
+                L::t("pill.airPaused")
+            } else if ui.options.get(10) == Some(&true) && ui.state.apple_present && ui.contacts {
+                L::t("aid.contacts")
             } else {
-                0.
+                L::t("recv.everyone")
             };
-        let left = cluster_left(width, cluster);
-        let add = left + title_w + 4.;
-        let clear = add + 20. + 2.;
-        let badge = clear + 16. + 4.;
+            (ui.state.files.len(), ui.state.devices.len(), receive, receiving)
+        };
 
         let mut root = div()
             .on_key_down(accessibility::dialog_tab)
@@ -200,113 +194,105 @@ impl Render for Finder {
                     s.ui.update(cx, |ui, _| ui.stage_files(files));
                 }
             }));
-        // gpui answers WindowControlArea::Drag from the first control hitbox
-        // under the pointer, so the drag handles are split around the traffic
-        // lights and the interactive title cluster instead of spanning the bar.
-        if left > 68. {
-            root = root.child(
-                at(64., 0., left - 66., HEAD).window_control_area(WindowControlArea::Drag),
-            );
-        }
-        if width > left + cluster + 12. {
-            root = root.child(
-                at(left + cluster + 4., 0., width - left - cluster - 4., HEAD)
-                    .window_control_area(WindowControlArea::Drag),
-            );
-        }
-        root = root.child(at(0., HEAD, width, 1.).bg(rgb(EDGE)));
-        for (i, (color, glyph)) in [
-            (DOT_CLOSE, "\u{2715}"),
-            (DOT_MIN, "\u{2212}"),
-            (DOT_ZOOM, "+"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let dot = at(12. + i as f32 * 18., middle - 6., 12., 12.)
-                .rounded_full()
-                .bg(rgb(color));
+        // Use Windows-style caption controls instead of macOS traffic lights.
+        root = root
+            .child(at(0., 0., width - 3. * CAPTION, HEAD).window_control_area(WindowControlArea::Drag))
+            .child(radar::brand(24., HEAD / 2.))
+            .child(strong(txt(48., HEAD / 2., width - 3. * CAPTION - 54., "NekoDrop · AirDrop", 14., INK)))
+            .child(at(0., HEAD, width, 1.).bg(rgb(EDGE)));
+        for (i, glyph, caption) in [
+            (0, "\u{e921}", L::t("finder.minimize")),
+            (1, "\u{e922}", L::t("finder.zoom")),
+            (2, "\u{e8bb}", L::t("send.close")),
+        ] {
             root = root.child(click(
-                dot.child(
-                    center(6., 6., 12., glyph, 9., 0x272727)
-                        .opacity(0.)
-                        .hover(|s| s.opacity(1.)),
-                ),
+                at(width - (3 - i) as f32 * CAPTION, 0., CAPTION, HEAD)
+                    .hover(|s| s.bg(rgb(TINT)))
+                    .child(icon(CAPTION / 2., HEAD / 2., glyph, 12., SUB)),
                 96000 + i,
                 cx,
                 move |s, w, _cx| match i {
-                    0 => {
+                    0 => w.minimize_window(),
+                    1 => w.zoom_window(),
+                    _ => {
                         s.dispatch(live::Action::Clear);
                         w.remove_window()
                     }
-                    1 => w.minimize_window(),
-                    _ => w.zoom_window(),
                 },
-            ));
+            ).aria_label(caption));
         }
+
         root = root
-            .child(strong(txt(left, middle, title_w + 2., title, 13., INK)))
-            .child(click(
-                at(add, middle - 10., 20., 20.)
-                    .shape(Part::Chip, 4.)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon(10., 10., "\u{e70d}", 9., SUB)),
-                96010,
-                cx,
-                |s, _, cx| s.ui.update(cx, |ui, _| ui.pick(None)),
-            ).aria_label(L::t("main.addShort")));
-        if staged > 0 {
-            root = root
-                .child(click(
-                    at(clear, middle - 8., 16., 16.)
-                        .shape(Part::Chip, 4.)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon(8., 8., "\u{e8bb}", 8., SUB)),
-                    96011,
-                    cx,
-                    |s, _, _| s.dispatch(live::Action::Clear),
-                ).aria_label(L::t("main.clear")))
-                .child(at(badge, middle - 7., badge_w, 14.).rounded_full().bg(rgb(TEAL)))
-                .child(strong(center(
-                    badge + badge_w / 2.,
-                    middle,
-                    badge_w,
-                    count,
-                    9.,
-                    ON_ACCENT,
-                )));
-        }
-        // RadarView.xaml.cs:119-136 FinderMode: the body is always the device
-        // grid (GridChoice.IsChecked = true), never the radar. `apply` resets
-        // `mode` to the saved panel view, so it is forced before every draw and
-        // the panel's own Settings.DeviceView stays untouched.
-        let body_h = (height - HEAD - 1.).max(0.);
+            .child(at(PAD, HEAD + 4., layout.body_w, SECTION - 4.)
+                .flex().items_center().gap(px(10.))
+                .child(label(L::t("main.nearby"), 19., INK).font_weight(FontWeight::SEMIBOLD))
+                .child(div().px(px(8.)).py(px(2.)).rounded_full().bg(rgb(TINT))
+                    .child(numeric(label(devices.to_string(), 12., TEAL)))));
+
+        // Keep the existing send/receive, peer options and drop handlers.
+        // Force grid mode only on this window, not in the user's main panel.
         let grid = self.ui.update(cx, |ui, ui_cx| {
             ui.mode = 2;
-            let grid=ui.nearby(at(0., 0., width, body_h), width, body_h, 0., w, ui_cx);
-            let grid=ui.peer_options(grid,width,body_h,ui_cx);
-            ui.links_overlay(grid,width,body_h,ui_cx)
+            let grid = ui.nearby(at(0., 0., layout.body_w, layout.body_h),
+                layout.body_w, layout.body_h, 0., w, ui_cx);
+            let grid = ui.peer_options(grid, layout.body_w, layout.body_h, ui_cx);
+            ui.links_overlay(grid, layout.body_w, layout.body_h, ui_cx)
         });
-        root.child(
-            at(0., HEAD + 1., width, body_h)
-                .bg(material::surface(PANEL))
-                .overflow_hidden()
-                .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(rgb(TINT)))
-                .child(grid),
-        )
-        .child(click(
-            at(width - 30., height - 26., 20., 20.).child(icon(10., 10., "\u{e713}", 14., SUB)),
-            96012,
-            cx,
-            // FinderWindow.xaml.cs Settings_Click => ShowSettings("general");
-            // tab 0 of the settings page is 常规.
-            |s, _, cx| {
-                s.parent.open(Settings, cx);
-            },
-        ))
+        root = root.child(at(PAD, layout.body_y, layout.body_w, layout.body_h)
+            .overflow_hidden().child(grid));
+
+        // One persistent staging strip: add/drop/paste, count and clear.
+        let tray_y = layout.footer_y;
+        let add_w = 116.;
+        let paste_w = 68.;
+        let clear_w = 66.;
+        let add_x = width - PAD - add_w - 12.;
+        let paste_x = add_x - paste_w - 6.;
+        let clear_x = paste_x - clear_w - 6.;
+        let text_w = (clear_x - PAD - 48.).max(1.);
+        let first = if staged == 0 { L::t("main.dropTitle") } else { L::t("main.files") };
+        let second = if staged == 0 { L::t("main.dropTarget") } else { L::f("main.count", &[&staged]) };
+        root = root
+            .child(panel(PAD, tray_y, layout.body_w, 55., 12., CARD)
+                .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(rgb(TINT)).border_color(rgb(TEAL))))
+            .child(parts::halo(Part::Avatar, PAD + 26., tray_y + 27., 17., TINT))
+            .child(icon(PAD + 26., tray_y + 27., "\u{e7c3}", 17., TEAL))
+            .child(strong(txt(PAD + 48., tray_y + 19., text_w, first, 13., INK)))
+            .child(numeric(txt(PAD + 48., tray_y + 38., text_w, second, 11., SUB)))
+            .child(click(button(add_x, tray_y + 12., add_w, 31., L::t("main.addShort"), true),
+                96010, cx, |s, _, cx| s.ui.update(cx, |ui, _| ui.pick(None))))
+            .child(click(button(paste_x, tray_y + 12., paste_w, 31., L::t("main.paste"), false),
+                96013, cx, |s, _, cx| s.ui.update(cx, |ui, _| ui.stage_clipboard())));
+        if staged > 0 {
+            root = root.child(click(
+                button(clear_x, tray_y + 12., clear_w, 31., L::t("main.clear"), false),
+                96011, cx, |s, _, _| s.dispatch(live::Action::Clear),
+            ));
+        }
+
+        // Read-only policy indication; no automatic change to receiving settings.
+        let status = format!("{} · {}", L::t("recv.title"), receive);
+        root
+            .child(radar::disc(PAD + 6., height - 23., 4., if receiving { TEAL } else { SUB }))
+            .child(txt(PAD + 18., height - 23., width - 2. * PAD - 118., status, 12., SUB))
+            .child(click(
+                button(width - PAD - 94., height - 38., 94., 30., L::t("main.settings"), false),
+                96012, cx, |s, _, cx| s.parent.open(Settings, cx),
+            ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[::core::prelude::v1::test]
+    fn sharing_grid_and_tray_fit_minimum_and_wide_windows() {
+        for (width, height) in [(560., 380.), (760., 520.), (1280., 720.)] {
+            let layout = SharingLayout::new(width, height);
+            assert!(layout.body_w >= 520.);
+            assert!(layout.body_h >= 128.);
+            assert!(layout.body_y + layout.body_h < layout.footer_y);
+            assert!(layout.footer_y + 55. < height - 38.);
+        }
     }
 }
