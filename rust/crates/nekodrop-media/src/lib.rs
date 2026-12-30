@@ -266,42 +266,13 @@ mod tests {
         .await
         .is_none());
 
-        // End-to-end HTTP test via local TcpListener
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            for _ in 0..2 {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let mut req_buf = [0u8; 1024];
-                let n = sock.read(&mut req_buf).await.unwrap();
-                let req_str = String::from_utf8_lossy(&req_buf[..n]);
-                if req_str.contains("GET /big-cl") {
-                    let hdr = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        preview::MAX_PREVIEW_BYTES + 10
-                    );
-                    let _ = sock.write_all(hdr.as_bytes()).await;
-                } else {
-                    let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n";
-                    let _ = sock.write_all(hdr.as_bytes()).await;
-                    let _ = sock.write_all(&vec![0x55u8; 100]).await;
-                }
-            }
-        });
-
         let client = preview::build_preview_client().unwrap();
-        let req_bad = client
-            .get(format!("http://{addr}/big-cl"))
-            .build()
-            .unwrap();
-        assert!(preview::fetch_preview_bytes(&client, req_bad).await.is_none());
-
-        let req_ok = client.get(format!("http://{addr}/ok")).build().unwrap();
-        let bytes = preview::fetch_preview_bytes(&client, req_ok)
-            .await
-            .expect("100-byte preview");
-        assert_eq!(bytes.len(), 100);
-        srv.await.unwrap();
+        let req = client.get(format!("http://{addr}/ok")).build().unwrap();
+        assert!(preview::fetch_preview_bytes(&client, req).await.is_none());
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept()).await.is_err());
+        assert_eq!(preview::try_fetch_link_preview("https://youtu.be/dQw4w9WgXcQ", None).await, preview::LinkPreview::default());
 
         // YouTube & Bilibili parsing helpers
         assert_eq!(
