@@ -233,75 +233,18 @@ impl Relay {
         }
     }
 
-    pub fn load(data: &[RelayRuleData]) -> Vec<RelayRule> {
-        data.iter().filter_map(RelayRule::from_data).collect()
+    // Modified 2026-12-30: disable automatic forwarding.
+    pub fn load(_data: &[RelayRuleData]) -> Vec<RelayRule> { vec![] }
+    pub fn save(_rules: &[RelayRule]) -> Vec<RelayRuleData> { vec![] }
+    pub fn add(_rules: &mut Vec<RelayRule>, _rule: RelayRule) -> Option<bool> { None }
+    pub fn blocker(_rule: &RelayRule, _s: &Settings) -> String {
+        "Automatic forwarding disabled by privacy policy".into()
     }
-
-    pub fn save(rules: &[RelayRule]) -> Vec<RelayRuleData> {
-        rules.iter().map(RelayRule::to_data).collect()
-    }
-
-    /// Adds a rule. Returns `None` if `from == to`, `Some(true)` if an existing rule
-    /// for `from` was replaced, or `Some(false)` if appended.
-    pub fn add(rules: &mut Vec<RelayRule>, rule: RelayRule) -> Option<bool> {
-        if rule.from.same(&rule.to) {
-            return None;
-        }
-        if let Some(slot) = rules.iter_mut().find(|r| r.from.same(&rule.from)) {
-            *slot = rule;
-            Some(true)
-        } else {
-            rules.push(rule);
-            Some(false)
-        }
-    }
-
-    /// Reason why a rule cannot operate with the current settings (`""` when ready).
-    pub fn blocker(rule: &RelayRule, s: &Settings) -> String {
-        if rule.from.same(&rule.to) {
-            return L::t("relay.samePair");
-        }
-        if rule.from.protocol == RelayEnd::LOCAL_SEND {
-            return L::t("relay.localSendSource");
-        }
-        for end in [&rule.from, &rule.to] {
-            if end.protocol == RelayEnd::MTA && !s.mta_on {
-                return L::f("relay.needMta", &[&end.name]);
-            }
-            if end.protocol == RelayEnd::LOCAL_SEND && !s.local_send_on {
-                return L::f("relay.needLocalSend", &[&end.name]);
-            }
-            if end.protocol == RelayEnd::XIAOMI && !s.xiaomi_share_on {
-                let label = RelayEnd::protocol_label(&end.protocol);
-                return L::f("def.protoOff", &[&end.name, &label]);
-            }
-            if end.protocol == RelayEnd::AIRDROP && !s.discoverable {
-                return L::f("relay.needAirDrop", &[&end.name]);
-            }
-        }
-        String::new()
-    }
-
-    pub fn working(rules: &[RelayRule], s: &Settings) -> Vec<RelayRule> {
-        rules
-            .iter()
-            .filter(|r| Self::blocker(r, s).is_empty())
-            .cloned()
-            .collect()
-    }
-
-    /// Destination for an incoming transfer from `sender`, if a rule matches.
+    pub fn working(_rules: &[RelayRule], _s: &Settings) -> Vec<RelayRule> { vec![] }
     pub fn target_for<'a>(
-        rules: &'a [RelayRule],
-        protocol: &str,
-        peer_id: Option<&str>,
-        sender: &str,
-    ) -> Option<&'a RelayEnd> {
-        rules
-            .iter()
-            .find(|r| !r.from.same(&r.to) && r.from.is_sender(protocol, peer_id, sender))
-            .map(|r| &r.to)
-    }
+        _rules: &'a [RelayRule], _protocol: &str, _peer_id: Option<&str>, _sender: &str,
+    ) -> Option<&'a RelayEnd> { None }
+
 }
 
 #[cfg(test)]
