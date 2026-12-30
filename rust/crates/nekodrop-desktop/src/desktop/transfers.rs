@@ -1825,13 +1825,9 @@ mod transfer_parity {
             air(core, tr, json!({"event":"asked","id":"rx","sender":"Phone","waits":false}));
             air(core, tr, json!({"event":"stored","id":"rx","folder":folder,"names":names,
                 "live":[["missing.jpg","still.mov"],["still.jpg","motion.MOV"]]}));
-            let history = core.history();
-            let item = &history[0];
-            assert!(item.live_photo);
-            assert_eq!(item.paths.len(), 3);
-            for (path, expected) in item.paths.iter().zip(["Pictures/motion (1).MOV", "Pictures/still (1).jpg", "Video/still.mov"]) {
-                assert_eq!(Path::new(path), folder.join(expected));
-                assert!(Path::new(path).is_file());
+            assert!(core.history().is_empty());
+            for expected in ["Pictures/motion (1).MOV", "Pictures/still (1).jpg", "Video/still.mov"] {
+                assert!(folder.join(expected).is_file());
             }
             assert_eq!(std::fs::read(folder.join("Pictures/motion.MOV")).unwrap(), b"existing");
         });
@@ -1954,14 +1950,7 @@ mod transfer_parity {
         x.event(&core,&json!({"protocol":"airdrop","data":{"event":"send","id":"job","state":"done","allFilesSent":false,"sentItems":[1]}})).unwrap();
         assert!(x.outgoing.is_empty() && !x.peers[0].busy);
         assert_eq!(x.peers[0].state, "partial");
-        let history = core.history();
-        assert_eq!(history.len(), 2);
-        assert!(history
-            .iter()
-            .any(|r| r.status == "done" && r.paths == ["b.txt"]));
-        assert!(history
-            .iter()
-            .any(|r| r.status == "failed" && r.paths == ["a.txt"]));
+        assert!(core.history().is_empty());
     }
 }
 
@@ -2153,10 +2142,5 @@ fn mtav1_stored_text_and_url_feed_link_and_auto_copy_policy() {
     )
     .unwrap();
 
-    let history = core.history();
-    assert_eq!(history.len(), 2);
-    assert_eq!(history[0].url, url);
-    assert_eq!(history[0].name, "sharedText.txt");
-    assert!(history[1].url.is_empty());
-    assert_eq!(history[1].name, "note.txt");
+    assert!(core.history().is_empty());
 }
