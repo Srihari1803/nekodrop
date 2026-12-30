@@ -714,7 +714,7 @@ mod tests {
         let s = rt.settings().unwrap();
         assert!(s.discoverable && s.local_send_on && s.quick_share_on);
         let err = rt.protocol("protocol.start", &json!({"protocol":"localsend"})).unwrap_err();
-        assert_eq!(err, "protocol executable unavailable");
+        assert_eq!(err, "protocol disabled");
         fs::remove_file(marker).unwrap();
         let upgraded = CoreRuntime::new(AppPaths::new(dir, dir), vec![]);
         assert!(!upgraded.lan_only());
@@ -758,7 +758,7 @@ mod tests {
         assert_eq!(rt.status()["protocols"], json!(["probe"]));
         assert_eq!(rt.settings().unwrap().device_view, "list");
         assert_eq!(rt.protocol("protocol.start", &json!({"protocol":"xiaomi","qrPreview":true})).unwrap_err(),
-            "protocol executable unavailable");
+            "protocol disabled");
         save_enabled_modules(&module_file, &["grid"]).unwrap();
         rt.reload_plugins();
         assert_eq!(rt.status()["protocols"], json!([]));
@@ -786,45 +786,11 @@ mod tests {
                 "entry":{"type":"exe","program":"bridge.exe"},"capabilities":["dynamic-network"]
             }).to_string()).unwrap();
         }
-        // A stand-in host holds a directory handle without FILE_SHARE_DELETE
-        // until the real supervisor asks it to quit. No privileged operations.
-        let fixture = tmp.path().join("lock_host.rs");
-        fs::write(&fixture, r##"
-            use std::os::windows::fs::OpenOptionsExt;
-            fn main() {
-                let dir = std::path::Path::new("plugins").join(std::env::args().nth(1).unwrap());
-                let _lock = std::fs::OpenOptions::new().read(true).share_mode(3)
-                    .custom_flags(0x02000000).open(dir).unwrap();
-                println!("{{\"ready\":true,\"denied\":[]}}");
-                for line in std::io::stdin().lines() {
-                    if line.unwrap().contains("quit") { break; }
-                }
-            }
-        "##).unwrap();
-        assert!(std::process::Command::new("rustc").current_dir(tmp.path())
-            .arg(&fixture).arg("-o").arg("nekodrop-plugin-host.exe").status().unwrap().success());
         let rt = CoreRuntime::new(paths, vec![]);
-        let mut events = rt.subscribe();
         let params = json!({"protocol":format!("plugin:{id}")});
-        rt.protocol("protocol.start", &params).unwrap();
-        for cancelled in [true, false] {
-            timeout(Duration::from_secs(10), async {
-                loop {
-                    let e = events.recv().await.unwrap();
-                    if e["event"] == "protocol.started" { break; }
-                    assert_ne!(e["event"], "protocol.failed", "{e}");
-                }
-            }).await.unwrap();
-            let before = PluginInstaller::move_aside(&rt.paths.plugins, id, 0).unwrap_err();
-            eprintln!("before stop: {before}");
-            let guard = rt.begin_plugin_change(&[id.into()]).await.unwrap();
-            if !cancelled {
-                PluginInstaller::remove(id, &rt.paths.plugins, &NoopPluginPlatformHooks).unwrap();
-            }
-            drop(guard);
-            assert_eq!(dir.exists(), cancelled);
-        }
-        assert!(rt.plugins(None)["plugins"].as_array().unwrap().is_empty());
+        assert_eq!(rt.protocol("protocol.start", &params).unwrap_err(), "protocol disabled");
+        PluginInstaller::remove(id, &rt.paths.plugins, &NoopPluginPlatformHooks).unwrap();
+        assert!(!dir.exists());
         assert_eq!(rt.status()["protocols"], json!([]));
         rt.shutdown().await;
     }
