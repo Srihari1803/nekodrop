@@ -410,7 +410,6 @@ jobs:
             rust/target/release/nekodrop-mcp.exe
             rust/target/release/nekodrop-engine.exe
             rust/target/release/nekodrop-plugin-host.exe
-            rust/target/release/nekodrop-huaweishare.exe
             rust/target/release/nekodrop-flclash-shim.exe
 
   apple-helpers:

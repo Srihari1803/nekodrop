@@ -224,7 +224,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Rust nekodrop-cli self-test failed' }
 if ($LASTEXITCODE -ne 0) { throw 'Rust nekodrop-cli manifest verification failed' }
 } else {
   $release = if ($CiRust) { "$repo\build\ci-client" } else { "$repo\rust\target\release" }
-  foreach ($binary in 'nekodrop-engine.exe','nekodrop-mcp.exe','nekodrop-plugin-host.exe','nekodrop-huaweishare.exe') {
+  foreach ($binary in 'nekodrop-engine.exe','nekodrop-mcp.exe','nekodrop-plugin-host.exe') {
     Copy-Item -LiteralPath "$release\$binary" -Destination $stage -Force
   }
   Copy-Item "$release\nekodrop-gpui.exe" "$stage\nekodrop.exe" -Force
@@ -265,10 +265,17 @@ if ($LASTEXITCODE -ne 0) { throw 'Rust nekodrop-cli manifest verification failed
     }
   }
   Copy-Item "$release\nekodrop-flclash-shim.exe" "$stage\nekodrop-flclash-link.exe" -Force
-  foreach ($binary in 'nekodrop-engine.exe','nekodrop-huaweishare.exe') {
+  foreach ($binary in 'nekodrop-engine.exe') {
     & "$stage\$binary" --selftest
     if ($LASTEXITCODE) { throw "$binary self-test failed" }
   }
+  # Fail closed if a native installer ever regains a standalone non-AirDrop worker.
+  $forbidden = @('localsend','quickshare','mta','mtav1','huaweishare','xiaomi','xiaomi-lyra')
+  foreach ($protocol in $forbidden) {
+    if (Test-Path -LiteralPath "$stage\nekodrop-$protocol.exe") { throw "Non-AirDrop protocol worker in native payload: $protocol" }
+  }
+  $applets = @(& "$stage\nekodrop-engine.exe" --list)
+  if ($LASTEXITCODE -ne 0 -or ($applets -join ',') -ne 'airdrop,service,cli') { throw 'Unexpected unified engine applets' }
   & "$stage\nekodrop-engine.exe" cli verify-manifests "$repo"
   if ($LASTEXITCODE) { throw 'Manifest verification failed' }
   foreach ($managed in 'coreclr.dll','hostfxr.dll','PresentationFramework.dll','nekodrop.dll','nekodrop-plugin-host.dll') {

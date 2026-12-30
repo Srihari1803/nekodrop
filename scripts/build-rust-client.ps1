@@ -11,7 +11,7 @@ try {
   if ($wpf) { $buildArgs += @('--exclude','nekodrop-desktop','--exclude','nekodrop-plugin-host') }
   else {
     $buildArgs = @('build','--release','--locked','-p','nekodrop-gpui','-p','nekodrop-mcp','-p','nekodrop-engine',
-                   '-p','nekodrop-plugin-host','-p','nekodrop-huaweishare','-p','nekodrop-flclash-shim')
+                   '-p','nekodrop-plugin-host','-p','nekodrop-flclash-shim')
   }
   & $cargo @buildArgs
   if ($LASTEXITCODE -ne 0) { throw 'Rust backend workspace build failed' }

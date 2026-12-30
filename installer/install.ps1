@@ -470,8 +470,16 @@ function Resolve-NekoModules([string]$Spec) {
   return [pscustomobject]@{ Chosen = @($all | Where-Object { $_ -in $chosen }) }
 }
 
+# The unified native build is AirDrop-only. Keep optional appearance, shell,
+# and explicitly selected Apple identity support, but not other protocols.
+function Resolve-PrivateNekoModules([string]$Spec) {
+  $all = @('themes','dragfloat','finder','radar','list','grid','appleidplus')
+  $chosen = @((Resolve-NekoModules $Spec).Chosen | Where-Object { $_ -in $all })
+  return (Resolve-NekoModules ($chosen -join ','))
+}
+
 # Walk the installation, not any junction or symbolic link inside it.
-# Install the sharing transports on fresh LAN-only systems. Their network
+# Install the sharing transports on fresh LAN-only systems (legacy rollback only). Their network
 # listeners still require consent in Settings. Preserve upgrades and manual
 # module selections, including deliberate removals.
 function Get-LanShareModules([string]$Spec, [bool]$Fresh) {
@@ -680,9 +688,11 @@ function Clear-NekoLegacyPayload([string]$Root, [string]$Stage = '') {
     if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force -ErrorAction Stop }
   }
   # Upgrades from multi-exe Rust builds to unified nekodrop-engine.exe: reclaim ~25 MB.
-  if (Test-Path -LiteralPath (Join-Path $base.FullName 'nekodrop-engine.exe') -PathType Leaf) {
+  $nativeRoot = if ($Stage) { $Stage } else { $base.FullName }
+  if (Test-Path -LiteralPath (Join-Path $nativeRoot 'nekodrop-engine.exe') -PathType Leaf) {
     foreach ($file in 'nekodrop-airdrop.exe', 'nekodrop-localsend.exe', 'nekodrop-mta.exe',
-                      'nekodrop-quickshare.exe', 'nekodrop-xiaomi.exe',
+                      'nekodrop-mtav1.exe', 'nekodrop-quickshare.exe', 'nekodrop-xiaomi.exe',
+                      'nekodrop-xiaomi-lyra.exe', 'nekodrop-huaweishare.exe',
                       'nekodrop-service-rs.exe', 'nekodrop-cli.exe',
                       'nekodrop-plugin-host.dll',
                       'nekodrop-plugin-host.deps.json', 'nekodrop-plugin-host.runtimeconfig.json') {
@@ -1470,6 +1480,8 @@ if ($SelfTest) {
   if ($mods.Chosen.Count -ne $NekoModules.Count) { $fail += 'modules *: not everything chosen' }
   $mods = Resolve-NekoModules ''
   if (($mods.Chosen -join ',') -ne 'radar') { $fail += "modules empty: $($mods.Chosen -join ',')" }
+  if (((Resolve-PrivateNekoModules 'grid,huaweishare,mtav1,localsend,quickshare,xiaomi,relay,clash,appleidplus').Chosen -join ',') -ne 'grid,appleidplus') { $fail += 'private modules allowed a non-AirDrop protocol' }
+  if (((Resolve-PrivateNekoModules 'localsend,quickshare').Chosen -join ',') -ne 'radar') { $fail += 'private modules missing default radar' }
   $mods = Resolve-NekoModules 'grid, HuaweiShare,bogus'
   if (($mods.Chosen -join ',') -ne 'huaweishare,grid') { $fail += "modules mixed: $($mods.Chosen -join ',')" }
   $ac3165 = Dev 'PCI\VEN_8086&DEV_3165&SUBSYS_44108086&REV_79' 'Intel(R) Dual Band Wireless-AC 3165'
@@ -1736,7 +1748,8 @@ if ($SelfTest) {
     New-Item -ItemType Directory -Path $radio -Force | Out-Null
     # Upgrade cleanup removes only app payload; settings and user data survive.
     $old = @("python\python.exe","quickshare\quickshare-bridge.py","huaweishare\huaweishare-bridge.py","pydeps\cryptography","NekoDropService.exe","nekodrop-airdrop.exe","nekodrop-service-rs.exe","nekodrop-cli.exe")
-    $keep = @("nekodrop-engine.exe","nekodrop-plugin-host.exe","nekodrop-huaweishare.exe","nekodrop-flclash-link.exe","modules.json","user-notes.txt")
+    $old += @("nekodrop-huaweishare.exe","nekodrop-mtav1.exe","nekodrop-xiaomi-lyra.exe","nekodrop-quickshare.exe","nekodrop-localsend.exe")
+    $keep = @("nekodrop-engine.exe","nekodrop-plugin-host.exe","nekodrop-flclash-link.exe","modules.json","user-notes.txt")
     $old += @('nekodrop.deps.json','nekodrop.runtimeconfig.json','nekodrop.dll','NekoDrop.Core.dll',
               'coreclr.dll','System.Private.CoreLib.dll','PresentationCore.dll','zh-Hans\PresentationCore.resources.dll',
               'fr\WindowsBase.resources.dll','mscordaccore_amd64_amd64_8.0.3426.52217.dll')
@@ -1824,11 +1837,16 @@ if (-not $DryRun) {
     }
   }
   if (-not (Test-Path -LiteralPath "$Source\nekodrop.exe" -PathType Leaf)) { throw 'Missing client executable' }
-  $components = if ($hasUnified) { 'engine','plugin-host','flclash-link','huaweishare' }
+  $components = if ($hasUnified) { 'engine','plugin-host','flclash-link' }
                 else { 'plugin-host','service-rs','cli','airdrop','localsend','quickshare','huaweishare','mta','xiaomi' }
   foreach ($name in $components) {
     $required = Join-Path $Source "nekodrop-$name.exe"
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "Missing native component: $required" }
+  }
+  if ($hasUnified) {
+    foreach ($protocol in 'localsend','quickshare','mta','mtav1','huaweishare','xiaomi','xiaomi-lyra') {
+      if (Test-Path -LiteralPath (Join-Path $Source "nekodrop-$protocol.exe")) { throw "Non-AirDrop worker in native installer: $protocol" }
+    }
   }
 }
 function Test-TrustedAdminOwner([string]$Path) {
@@ -1907,7 +1925,9 @@ $supportedCards = $plan.Cards
 $arm64 = Test-Arm64Host
 $lanShareOnly = $plan.LanOnly -or $arm64
 if ($lanShareOnly) {
-  if ($arm64) {
+  if ($hasUnified) {
+    'AirDrop is unavailable on this adapter or architecture. Keeping Windows networking unchanged; this build has no alternate sharing protocols.'
+  } elseif ($arm64) {
     'Windows on ARM64: the AirDrop radio is x64-only and cannot run here. Keeping Windows networking; LAN sharing protocols remain available.'
   } else {
     'No supported AirDrop adapter. Keeping Windows networking; other sharing protocols remain available.'
@@ -1990,8 +2010,12 @@ if ("$Modules".Trim() -eq 'auto') {
   if ($freshLan) { '  modules: new Windows networking install' } else { "  modules: $($auto.Why)" }
 }
 if ($Modules -eq '*') { $Modules = ($NekoModules | Where-Object { $_ -ne 'appleidplus' }) -join ',' }
-if ($lanShareOnly) { $Modules = (Get-LanShareModules $Modules $freshLan) -join ',' }
-$moduleSet = Resolve-NekoModules $Modules
+if ($hasUnified) {
+  $moduleSet = Resolve-PrivateNekoModules $Modules
+} else {
+  if ($lanShareOnly) { $Modules = (Get-LanShareModules $Modules $freshLan) -join ',' }
+  $moduleSet = Resolve-NekoModules $Modules
+}
 "  modules: $(if ($moduleSet.Chosen) { $moduleSet.Chosen -join ', ' } else { '(none)' })"
 Step "copy to $Target" {
   New-Item -ItemType Directory -Force $Target | Out-Null
@@ -2275,7 +2299,7 @@ if ($lanShareOnly) {
     catch { "    TAP adapter not ready ($($_.Exception.Message)); concurrent mode will fall back to on-demand" }
   }
 }
-Step 'firewall: AirDrop (link-local), OPPO Share, LocalSend, Quick Share, Huawei and Xiaomi Share (local subnet)' {
+Step 'firewall: AirDrop (link-local); legacy rollback protocols only when applicable' {
   Get-NetFirewallRule -Group $FirewallGroup -ErrorAction SilentlyContinue | Remove-NetFirewallRule
   # Remove explicit Block rules for nekodrop's executables (commonly left behind
   # when a user clicks Cancel on a Windows Firewall prompt for python.exe; Block
@@ -2297,29 +2321,32 @@ Step 'firewall: AirDrop (link-local), OPPO Share, LocalSend, Quick Share, Huawei
     New-NetFirewallRule @common -DisplayName 'nekodrop AirDrop discovery' -Protocol UDP -LocalPort 5353 | Out-Null
     foreach ($engineExe in (Join-Path $Target 'nekodrop-engine.exe'), (Join-Path $Target 'nekodrop-airdrop.exe')) {
       if (Test-Path -LiteralPath $engineExe) {
-        New-NetFirewallRule -Group $FirewallGroup -DisplayName 'nekodrop AirDrop engine' -Direction Inbound -Action Allow -Profile Any -Program $engineExe -RemoteAddress 'fe80::/64', 'LocalSubnet' | Out-Null
+        $remote = if ($hasUnified) { @('fe80::/64') } else { @('fe80::/64', 'LocalSubnet') }
+        New-NetFirewallRule -Group $FirewallGroup -DisplayName 'nekodrop AirDrop engine' -Direction Inbound -Action Allow -Profile Any -Program $engineExe -RemoteAddress $remote | Out-Null
       }
     }
   }
-  $lan = @{ Group = $FirewallGroup; Direction = 'Inbound'; Action = 'Allow'; Profile = 'Any'; RemoteAddress = 'LocalSubnet' }
-  New-NetFirewallRule @lan -DisplayName 'nekodrop Android Share' -Protocol TCP -LocalPort '38771-38779' | Out-Null
-  New-NetFirewallRule @lan -DisplayName 'nekodrop Android Share probe' -Protocol UDP -LocalPort '38772-38780' | Out-Null
-  # LocalSend (protocol v2): HTTPS server and multicast discovery on 53317.
-  New-NetFirewallRule @lan -DisplayName 'nekodrop LocalSend' -Protocol TCP -LocalPort 53317 | Out-Null
-  New-NetFirewallRule @lan -DisplayName 'nekodrop LocalSend discovery' -Protocol UDP -LocalPort 53317 | Out-Null
-  # Quick Share stays opt-in in the UI; the worker binds only a local IPv4 interface.
-  New-NetFirewallRule @lan -DisplayName 'nekodrop Quick Share' -Protocol TCP -LocalPort 53318 | Out-Null
-  New-NetFirewallRule @lan -DisplayName 'nekodrop Quick Share discovery' -Protocol UDP -LocalPort 5353 | Out-Null
-  # Huawei Share (experimental, opt-in): CoAP discovery and the worker's receive ports.
-  New-NetFirewallRule @lan -DisplayName 'nekodrop Huawei Share' -Protocol TCP -LocalPort '38790-38819' | Out-Null
-  New-NetFirewallRule @lan -DisplayName 'nekodrop Huawei Share discovery' -Protocol UDP -LocalPort 5684 | Out-Null
-  # Xiaomi Share / ShareMe (experimental, opt-in): QR-paired TCP control and file host.
-  New-NetFirewallRule @lan -DisplayName 'nekodrop Xiaomi Share' -Protocol TCP -LocalPort '38181-38200' | Out-Null
-  New-NetFirewallRule @lan -DisplayName 'nekodrop Xiaomi Share discovery' -Protocol UDP -LocalPort 5353 | Out-Null
-  # HyperOS phones connect back to a UDP and a TCP port that the worker picks for each transfer (#487).
-  foreach ($xiaomiExe in (Join-Path $Target 'nekodrop-engine.exe'), (Join-Path $Target 'nekodrop-xiaomi.exe')) {
-    if (Test-Path -LiteralPath $xiaomiExe) {
-      New-NetFirewallRule @lan -DisplayName 'nekodrop Xiaomi HyperOS receiver' -Program $xiaomiExe | Out-Null
+  if (-not $hasUnified) {
+    $lan = @{ Group = $FirewallGroup; Direction = 'Inbound'; Action = 'Allow'; Profile = 'Any'; RemoteAddress = 'LocalSubnet' }
+    New-NetFirewallRule @lan -DisplayName 'nekodrop Android Share' -Protocol TCP -LocalPort '38771-38779' | Out-Null
+    New-NetFirewallRule @lan -DisplayName 'nekodrop Android Share probe' -Protocol UDP -LocalPort '38772-38780' | Out-Null
+    # LocalSend (protocol v2): HTTPS server and multicast discovery on 53317.
+    New-NetFirewallRule @lan -DisplayName 'nekodrop LocalSend' -Protocol TCP -LocalPort 53317 | Out-Null
+    New-NetFirewallRule @lan -DisplayName 'nekodrop LocalSend discovery' -Protocol UDP -LocalPort 53317 | Out-Null
+    # Quick Share stays opt-in in the UI; the worker binds only a local IPv4 interface.
+    New-NetFirewallRule @lan -DisplayName 'nekodrop Quick Share' -Protocol TCP -LocalPort 53318 | Out-Null
+    New-NetFirewallRule @lan -DisplayName 'nekodrop Quick Share discovery' -Protocol UDP -LocalPort 5353 | Out-Null
+    # Huawei Share (experimental, opt-in): CoAP discovery and the worker's receive ports.
+    New-NetFirewallRule @lan -DisplayName 'nekodrop Huawei Share' -Protocol TCP -LocalPort '38790-38819' | Out-Null
+    New-NetFirewallRule @lan -DisplayName 'nekodrop Huawei Share discovery' -Protocol UDP -LocalPort 5684 | Out-Null
+    # Xiaomi Share / ShareMe (experimental, opt-in): QR-paired TCP control and file host.
+    New-NetFirewallRule @lan -DisplayName 'nekodrop Xiaomi Share' -Protocol TCP -LocalPort '38181-38200' | Out-Null
+    New-NetFirewallRule @lan -DisplayName 'nekodrop Xiaomi Share discovery' -Protocol UDP -LocalPort 5353 | Out-Null
+    # HyperOS phones connect back to a UDP and a TCP port that the worker picks for each transfer (#487).
+    foreach ($xiaomiExe in (Join-Path $Target 'nekodrop-engine.exe'), (Join-Path $Target 'nekodrop-xiaomi.exe')) {
+      if (Test-Path -LiteralPath $xiaomiExe) {
+        New-NetFirewallRule @lan -DisplayName 'nekodrop Xiaomi HyperOS receiver' -Program $xiaomiExe | Out-Null
+      }
     }
   }
 }

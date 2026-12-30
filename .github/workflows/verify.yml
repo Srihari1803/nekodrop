@@ -76,6 +76,12 @@ jobs:
           python -X utf8 scripts/card_docs.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Offline Windows installer policy tests
+        shell: pwsh
+        run: |
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ./installer/install.ps1 -SelfTest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Check the Inno finish page on component failure
         if: github.event_name == 'pull_request'
         shell: pwsh
