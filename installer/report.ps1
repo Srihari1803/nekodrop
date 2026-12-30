@@ -1448,9 +1448,9 @@ foreach ($part in @(
 Write-Host "nekodrop: report written to $reportPath"
 Write-Host "nekodrop: full logs written to $logsPath"
 if (-not $NoOpen) {
-  try { Set-Clipboard -Value $report } catch { }
+  # Privacy fork (2026-12-30): never copy diagnostics to the clipboard automatically.
   Start-Process notepad.exe -ArgumentList "`"$reportPath`""
   Start-Process explorer.exe -ArgumentList "/select,`"$reportPath`""
-  Write-Host 'The report is also on the clipboard. Paste it into a GitHub issue and attach the .txt file.'
+  Write-Host 'Diagnostic files are local only. Review them before sharing manually.'
   Start-Sleep -Seconds 3
 }
