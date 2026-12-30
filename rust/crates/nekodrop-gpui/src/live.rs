@@ -2086,8 +2086,8 @@ async fn run(
 // Privacy fork: the upstream LocalSend integration fixture is not a native AirDrop test.
 // Retain it for reference, but explicitly test rejection of LocalSend in the shipping policy.
 #[cfg(test)]
-#[test]
-fn privacy_rejects_localsend_loopback() {
+#[tokio::test]
+async fn privacy_rejects_localsend_loopback() {
     let tmp = tempfile::tempdir().unwrap();
     let paths = nekodrop_core::persistence::AppPaths::new(tmp.path(), tmp.path());
     let core = CoreRuntime::new(paths, vec![]);
