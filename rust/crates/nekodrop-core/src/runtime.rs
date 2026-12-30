@@ -142,6 +142,9 @@ impl CoreRuntime {
 
     pub fn new(paths: AppPaths, specs: Vec<ProtocolSpec>) -> Self {
         let settings = SettingsRepository(paths.settings.clone());
+        if settings.purge_recent_senders().is_err() {
+            eprintln!("Could not remove legacy sender history");
+        }
         let mut hosts = Hosts {
             modules: load_enabled_modules(&paths.plugins.with_file_name("modules.json")),
             changing: Vec::new(),

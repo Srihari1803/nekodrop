@@ -74,7 +74,11 @@ impl SettingsRepository {
     }
 
     fn decode(doc: &Map<String, Value>) -> io::Result<Settings> {
-        let mut settings: Settings = serde_json::from_value(Value::Object(doc.clone()))?;
+        // Legacy profiles may contain verified Apple IDs and device names from
+        // earlier offers. Never load an automatically collected sender list.
+        let mut fields = doc.clone();
+        fields.remove("RecentSenders");
+        let mut settings: Settings = serde_json::from_value(Value::Object(fields))?;
         if let Some(folder) = doc.get("CustomSaveFolder").and_then(Value::as_str) {
             settings.custom_save_folder = Some(folder.to_owned());
             settings.save_folder = folder.to_owned();
@@ -97,6 +101,16 @@ impl SettingsRepository {
         Self::decode(&self.document()?)
     }
 
+    /// Remove the obsolete sender-history field without touching intentional
+    /// trusted-sender rules, credentials, or received files.
+    pub(crate) fn purge_recent_senders(&self) -> io::Result<()> {
+        let mut doc = self.document()?;
+        if doc.remove("RecentSenders").is_some() {
+            save_json(&self.0, &doc)?;
+        }
+        Ok(())
+    }
+
     // Preserve unknown keys, but clear legacy and optional keys omitted on reset.
     pub fn save_desktop(&self, value: &Value) -> io::Result<Settings> {
         let fields = value
@@ -110,6 +124,7 @@ impl SettingsRepository {
             doc.remove(key);
         }
         doc.extend(fields.clone());
+        doc.remove("RecentSenders");
         let settings = Self::decode(&doc)?;
         save_json(&self.0, &doc)?;
         Ok(settings)
@@ -174,6 +189,7 @@ impl SettingsRepository {
                 Value::from(if ask { "off" } else { "everyone" }),
             );
         }
+        doc.remove("RecentSenders");
         let settings = Self::decode(&doc)?;
         save_json(&self.0, &doc)?;
         Ok(settings)
@@ -183,6 +199,32 @@ impl SettingsRepository {
 #[cfg(test)]
 mod upgrade_parity {
     use super::*;
+    #[test]
+    fn recent_sender_history_cannot_be_loaded_or_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = SettingsRepository(dir.path().join("settings.json"));
+        repo.purge_recent_senders().unwrap();
+        assert!(!repo.0.exists());
+        fs::write(&repo.0, r#"{"DeviceName":"My PC","RecentSenders":["private"],"AlwaysAccept":["chosen"],"FutureKey":7}"#).unwrap();
+        assert!(repo.load().unwrap().recent_senders.is_empty());
+        repo.purge_recent_senders().unwrap();
+        let doc = repo.document().unwrap();
+        assert!(!doc.contains_key("RecentSenders"));
+        assert_eq!(doc["AlwaysAccept"], json!(["chosen"]));
+        assert_eq!(doc["FutureKey"], 7);
+        repo.update(&json!({"RecentSenders":["should not persist"]})).unwrap();
+        assert!(!repo.document().unwrap().contains_key("RecentSenders"));
+        let mut settings = repo.load().unwrap();
+        settings.recent_senders = vec!["another private sender".into()];
+        settings.save(&repo.0).unwrap();
+        assert!(!repo.document().unwrap().contains_key("RecentSenders"));
+        assert!(repo.load().unwrap().recent_senders.is_empty());
+        assert_eq!(repo.load().unwrap().always_accept, ["chosen"]);
+        fs::write(&repo.0, "{invalid").unwrap();
+        assert!(repo.purge_recent_senders().is_err());
+        assert_eq!(fs::read_to_string(&repo.0).unwrap(), "{invalid");
+    }
+
     #[test]
     fn quit_on_home_close_is_opt_in_and_survives_other_edits() {
         let dir = tempfile::tempdir().unwrap();
@@ -258,7 +300,11 @@ mod upgrade_parity {
         let check = |settings: Settings, expected: &Map<String, Value>| {
             let actual = serde_json::to_value(settings).unwrap();
             for (k,v) in expected {
-                assert_eq!(&actual[k],v,"WPF field {k}");
+                if k == "RecentSenders" {
+                    assert_eq!(actual[k], json!([]), "sender history must remain empty");
+                } else {
+                    assert_eq!(&actual[k],v,"WPF field {k}");
+                }
             }
         };
         check(repo.load().unwrap(), &doc);

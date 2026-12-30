@@ -123,7 +123,7 @@ pub struct Settings {
     pub preserve_timestamps: bool,
     /// Senders accepted without asking, see `trusted_senders`.
     pub always_accept: Vec<String>,
-    /// The last verified senders that asked, newest first, as in `always_accept`.
+    /// Legacy schema compatibility only. The settings repository discards this history.
     pub recent_senders: Vec<String>,
     pub start_with_windows: bool,
     pub quit_on_home_close: bool,
@@ -453,7 +453,7 @@ mod tests {
         assert_eq!(settings.sort_folder_language, "zh");
         assert!(settings.sort_received_files);
         assert_eq!(settings.always_accept, vec!["iPhone|15 Pro"]);
-        assert_eq!(settings.recent_senders, vec!["iPad|Air", "Mac|Studio"]);
+        assert!(settings.recent_senders.is_empty());
         assert!(settings.start_with_windows);
         assert!(!settings.discoverable);
         assert_eq!(settings.language, "zh");

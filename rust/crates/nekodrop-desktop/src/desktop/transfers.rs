@@ -874,16 +874,7 @@ impl Transfers {
                 // remembered sender rules: anyone can copy a name and model.
                 let account = msg["account"].as_str().filter(|_| protocol == "airdrop");
                 let always = trusted_senders::entry(sender, model, account);
-                // Failure to persist the menu must not interrupt the current offer.
-                if let Some(key) = always.as_ref().filter(|k| s.recent_senders.first() != Some(*k)) {
-                    let mut recent = s.recent_senders.clone();
-                    recent.retain(|v| !trusted_senders::covers(v, key));
-                    recent.insert(0, key.clone());
-                    recent.truncate(8);
-                    if let Err(e) = core.update_settings(&json!({"RecentSenders":recent})) {
-                        eprintln!("saving recent senders: {e}");
-                    }
-                }
+                // Private mode never builds a recent-sender list from incoming offers.
                 let remembered = match trusted_senders::find(&s.always_accept, sender, model, account) {
                     trusted_senders::Match::No => false,
                     trusted_senders::Match::Yes => true,
@@ -1652,7 +1643,9 @@ mod transfer_parity {
             assert!(offer(tr, json!(MINE)).0);
             let mine = format!("Ivan's iPhone|iPhone|{MINE}");
             assert_eq!(list(), [mine.clone()]);
-            assert_eq!(core.settings().unwrap().recent_senders, [mine.clone()]);
+            assert!(core.settings().unwrap().recent_senders.is_empty());
+            assert!(!nekodrop_core::persistence::SettingsRepository(core.paths().settings.clone())
+                .document().unwrap().contains_key("RecentSenders"));
             // From now on the same name on another iPhone asks.
             assert!(offer(tr, json!(MINE)).0);
             assert_eq!(offer(tr, json!(OTHER)), (false, true));
