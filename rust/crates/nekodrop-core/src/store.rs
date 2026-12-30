@@ -979,32 +979,6 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let base = format!("http://127.0.0.1:{}", addr.port());
 
-        let srv_payload = payload.clone();
-        let server = tokio::spawn(async move {
-            for _ in 0..2 {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    break;
-                };
-                let mut buf = [0u8; 2048];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                if req.contains("/big-preview.png") {
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
-                        3 * 1024 * 1024
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                } else {
-                    let hdr = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
-                        srv_payload.len()
-                    );
-                    let _ = sock.write_all(hdr.as_bytes()).await;
-                    let _ = sock.write_all(&srv_payload).await;
-                }
-            }
-        });
-
         let dir = test_dir("http-dl");
         let manifest =
             PluginManifest::parse(V2_PLUGIN_JSON, false).expect("valid plugin manifest");
@@ -1017,10 +991,7 @@ mod tests {
             reviewed: true,
             repo: "a/b".into(),
         };
-        let path = StoreCatalog::download_entry(&entry, &dir, None)
-            .await
-            .expect("downloaded package");
-        assert_eq!(fs::read(&path).unwrap(), payload);
+        assert!(StoreCatalog::download_entry(&entry, &dir, None).await.is_none());
 
         let theme = ThemeEntry {
             id: "demo".into(),
@@ -1035,6 +1006,6 @@ mod tests {
             reviewed: true,
         };
         assert!(StoreCatalog::fetch_theme_preview(&theme).await.is_none());
-        server.abort();
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept()).await.is_err());
     }
 }
