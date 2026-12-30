@@ -7,11 +7,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+/// No automatic network update tasks in the AirDrop-only build.
+pub const NETWORK_UPDATES_DISABLED: bool = true;
 
 pub const RELEASES_API: &str =
     "https://api.github.com/repos/zheznanohana/nekodrop/releases?per_page=15";
@@ -531,106 +534,6 @@ pub fn default_update_cache_path() -> PathBuf {
     base.join("nekodrop").join("update-cache.json")
 }
 
-fn read_cache(path: &Path) -> (Option<String>, Option<String>) {
-    let Ok(text) = fs::read_to_string(path) else {
-        return (None, None);
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&text) else {
-        return (None, None);
-    };
-    let etag = val
-        .get("etag")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .filter(|s| !s.is_empty());
-    let json = val
-        .get("json")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .filter(|s| !s.is_empty());
-    (etag, json)
-}
-
-fn write_cache(path: &Path, etag: Option<&str>, json: &str) {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let obj = serde_json::json!({
-        "etag": etag.unwrap_or(""),
-        "json": json,
-    });
-    let _ = fs::write(path, obj.to_string());
-}
-
-fn parse_releases_with_prefix(
-    json: &str,
-    current: NumericVersion,
-    include_preview: bool,
-    download_prefix: &str,
-) -> Result<Option<Release>, String> {
-    let val: Value = serde_json::from_str(json).map_err(|e| format!("invalid releases json: {e}"))?;
-    let arr = val
-        .as_array()
-        .ok_or_else(|| "releases json must be an array".to_string())?;
-    let mut best: Option<Release> = None;
-    for r in arr {
-        if r.get("draft").and_then(|v| v.as_bool()) == Some(true) {
-            continue;
-        }
-        let preview = r.get("prerelease").and_then(|v| v.as_bool()) == Some(true);
-        if preview && !include_preview {
-            continue;
-        }
-        let tag = r.get("tag_name").and_then(|v| v.as_str()).unwrap_or("");
-        let Some(ver) = NumericVersion::parse(tag) else {
-            continue;
-        };
-        if ver <= current {
-            continue;
-        }
-        let page = r
-            .get("html_url")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let Some(assets) = r.get("assets").and_then(|v| v.as_array()) else {
-            continue;
-        };
-        for a in assets {
-            let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            if !name.starts_with("nekodrop-") || !name.ends_with("-setup.exe") {
-                continue;
-            }
-            let digest = a.get("digest").and_then(|v| v.as_str()).unwrap_or("");
-            let Some(hex_part) = digest.strip_prefix("sha256:") else {
-                continue;
-            };
-            let sha = hex_part.to_ascii_lowercase();
-            if !is_sha256_hex(&sha) {
-                continue;
-            }
-            let url = a
-                .get("browser_download_url")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if !url.starts_with(download_prefix) {
-                continue;
-            }
-            if best.as_ref().is_none_or(|b| ver > b.version) {
-                best = Some(Release {
-                    version: ver,
-                    tag: tag.to_string(),
-                    url: url.to_string(),
-                    sha256: sha,
-                    preview,
-                    page: page.clone(),
-                });
-            }
-        }
-    }
-    Ok(best)
-}
-
 // Only installed prereleases can step up to the same numeric release.
 // Keep remote tag parsing strictly numeric: never auto-install an Alpha.
 fn installed_floor(version: &str) -> NumericVersion {
@@ -670,150 +573,7 @@ pub async fn check_updates_with(
     }
 }
 
-async fn find_newer_from_web(
-    http: &reqwest::Client,
-    current: NumericVersion,
-    include_preview: bool,
-    endpoints: &UpdateEndpoints,
-) -> (bool, Option<Release>, Option<String>, Option<String>) {
-    let mut reached = false;
-    let mut tag: Option<String> = None;
-    let mut page_url: Option<String> = None;
-    let mut html: Option<String> = None;
-
-    if !include_preview {
-        if let Ok(resp) = http
-            .get(&endpoints.releases_latest)
-            .header("Accept", "text/html")
-            .send()
-            .await
-        {
-            let final_url = resp.url().as_str().to_string();
-            if resp.status().is_success() && final_url.starts_with(&endpoints.tag_url_prefix) {
-                reached = true;
-                let candidate = final_url[endpoints.tag_url_prefix.len()..]
-                    .split(['?', '#'])
-                    .next()
-                    .unwrap_or("")
-                    .to_string();
-                if let Some(v) = NumericVersion::parse(&candidate) {
-                    if v > current {
-                        tag = Some(candidate.clone());
-                        page_url = Some(format!("{}{candidate}", endpoints.tag_url_prefix));
-                        html = resp.text().await.ok();
-                    } else {
-                        return (true, None, None, None);
-                    }
-                }
-            }
-        }
-    }
-
-    if tag.is_none() {
-        if let Ok(resp) = http.get(&endpoints.releases_atom).send().await {
-            if resp.status().is_success() {
-                reached = true;
-                if let Ok(xml) = resp.text().await {
-                    if let Some((t, u)) = parse_atom_latest(&xml, &endpoints.tag_url_prefix) {
-                        tag = Some(t);
-                        page_url = Some(u);
-                    }
-                }
-            }
-        }
-    }
-
-    if tag.is_none() && include_preview {
-        if let Ok(resp) = http
-            .get(&endpoints.releases_page)
-            .header("Accept", "text/html")
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                reached = true;
-                if let Ok(page_html) = resp.text().await {
-                    if let Some((t, u)) =
-                        parse_releases_page_latest(&page_html, &endpoints.tag_url_prefix)
-                    {
-                        tag = Some(t);
-                        page_url = Some(u);
-                    }
-                }
-            }
-        }
-    }
-
-    let (Some(tag), Some(page_url)) = (tag, page_url) else {
-        return (reached, None, None, None);
-    };
-    let Some(ver) = NumericVersion::parse(&tag) else {
-        return (reached, None, None, None);
-    };
-    if ver <= current {
-        return (reached, None, None, None);
-    }
-
-    if html.is_none() {
-        if let Ok(resp) = http
-            .get(&page_url)
-            .header("Accept", "text/html")
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                html = resp.text().await.ok();
-            }
-        }
-    }
-
-    if let Some(body) = html {
-        let is_preview = body.to_ascii_lowercase().contains(">pre-release<");
-        if is_preview && !include_preview {
-            return (true, None, None, None);
-        }
-        let mut sha = parse_html_sha256(&body);
-        if sha.is_none() {
-            let expanded_url = format!("{}/expanded_assets/{tag}", endpoints.releases_page);
-            if let Ok(resp) = http
-                .get(&expanded_url)
-                .header("Accept", "text/html")
-                .send()
-                .await
-            {
-                if resp.status().is_success() {
-                    if let Ok(frag) = resp.text().await {
-                        sha = digest_from_expanded_assets(&frag, &format!("nekodrop-{ver}-setup.exe"));
-                    }
-                }
-            }
-        }
-        if let Some(sha) = sha {
-            let dl_url = format!(
-                "{}{tag}/nekodrop-{ver}-setup.exe",
-                endpoints.download_url_prefix
-            );
-            return (
-                true,
-                Some(Release {
-                    version: ver,
-                    tag,
-                    url: dl_url,
-                    sha256: sha,
-                    preview: is_preview,
-                    page: page_url,
-                }),
-                None,
-                None,
-            );
-        }
-    }
-
-    (reached, None, Some(tag), Some(page_url))
-}
-
-/// Downloads and SHA-256 verifies a [`Release`] installer into `dest_dir`,
-/// using 30s response-header timeout, 45s read-stall timeout, and source/mirror fallback.
+/// Compatibility API: downloading an installer is disabled in this fork.
 pub async fn download_verified_installer(
     _release: &Release,
     _source: &str,
@@ -821,68 +581,6 @@ pub async fn download_verified_installer(
     _progress: Option<&(dyn Fn(DownloadProgress) + Send + Sync)>,
 ) -> Result<PathBuf, String> {
     Err("Network updates disabled by privacy policy".into())
-}
-
-async fn fetch_to_file_with_timeouts(
-    http: &reqwest::Client,
-    url: &str,
-    dest: &Path,
-    progress: Option<&(dyn Fn(DownloadProgress) + Send + Sync)>,
-) -> Result<(), String> {
-    use tokio::io::AsyncWriteExt;
-
-    let mut resp = tokio::time::timeout(Duration::from_secs(30), http.get(url).send())
-        .await
-        .map_err(|_| "no answer within 30 s".to_string())?
-        .map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status().as_u16()));
-    }
-    let total = resp.content_length().unwrap_or(0);
-    let mut dst = tokio::fs::File::create(dest)
-        .await
-        .map_err(|e| e.to_string())?;
-    let start = Instant::now();
-    let mut done: u64 = 0;
-    let mut last_report = Instant::now();
-    let mut last_done: u64 = 0;
-
-    loop {
-        let chunk = tokio::time::timeout(Duration::from_secs(45), resp.chunk())
-            .await
-            .map_err(|_| "the download stalled (no data for 45 s)".to_string())?
-            .map_err(|e| e.to_string())?;
-        let Some(bytes) = chunk else {
-            break;
-        };
-        dst.write_all(&bytes).await.map_err(|e| e.to_string())?;
-        done += bytes.len() as u64;
-
-        if let Some(cb) = progress {
-            let elapsed_ms = last_report.elapsed().as_millis() as u64;
-            if total > 0 && elapsed_ms >= 100 {
-                let bps = ((done - last_done) * 1000) / elapsed_ms.max(1);
-                let pct = (done.saturating_mul(100) / total).min(99) as u8;
-                cb(DownloadProgress {
-                    percent: pct,
-                    bytes_per_second: bps,
-                });
-                last_done = done;
-                last_report = Instant::now();
-            }
-        }
-    }
-    dst.flush().await.map_err(|e| e.to_string())?;
-
-    if let Some(cb) = progress {
-        // EOF after flush is definitive even with chunked transfer encoding.
-        let ms = start.elapsed().as_millis() as u64;
-        cb(DownloadProgress {
-            percent: 100,
-            bytes_per_second: done.saturating_mul(1000).checked_div(ms).unwrap_or(0),
-        });
-    }
-    Ok(())
 }
 
 /// PowerShell cleanup script run after installer exit when `DeleteInstallerAfterInstall` is enabled.

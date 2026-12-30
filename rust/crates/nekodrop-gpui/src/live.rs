@@ -769,6 +769,19 @@ fn search_lifetime_is_not_receiver_lifetime() {
     assert!(b.should_stop(true, now)); // explicit short discovery
 }
 
+const ACTIVE_UI_TICK: Duration = Duration::from_millis(40);
+const IDLE_UI_TICK: Duration = Duration::from_millis(200);
+
+fn ui_tick_period(active: bool) -> Duration {
+    if active { ACTIVE_UI_TICK } else { IDLE_UI_TICK }
+}
+
+#[test]
+fn idle_ui_refreshes_less_often_without_slowing_active_transfers() {
+    assert_eq!(ui_tick_period(true), Duration::from_millis(40));
+    assert_eq!(ui_tick_period(false), Duration::from_millis(200));
+}
+
 async fn run(
     core: CoreRuntime,
     mut rx: mpsc::UnboundedReceiver<Action>,
@@ -880,12 +893,13 @@ async fn run(
     let mut check_clash = tokio::time::Instant::now();
     let mut watcher = nekodrop_win_platform::clash_tun::WatcherRepair::default();
     let mut watcher_job = tokio::task::JoinSet::new();
-    let mut check_receiver = tokio::time::interval(Duration::from_secs(60));
-    check_receiver.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut repair: Option<tokio::task::AbortHandle> = None;
-    let mut tick = tokio::time::interval(Duration::from_millis(40));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let (mut dirty, mut history, mut counter) = (true, true, 0u64);
+    // Idle UI wakes at 5 Hz rather than 25 Hz. Service maintenance uses wall
+    // clock deadlines, so discovery and keep-alives keep their original cadence.
+    let mut next_tick = tokio::time::Instant::now();
+    let mut next_address = next_tick;
+    let mut next_housekeeping = next_tick;
+    let mut next_touch = next_tick;
+    let (mut dirty, mut history) = (true, true);
     let (results, mut updates) = mpsc::unbounded_channel::<Input>();
     let mut pending: Option<updater::Release> = None;
     let mut updating = false;
@@ -928,19 +942,6 @@ async fn run(
                      });
                      continue;
                  },
-                 _=check_receiver.tick(), if settings.xiaomi_share_on=>{
-                     // A successful sender sign-in may still lack a receiver certificate.
-                     // Registration is rate limited by ensure_receive. Never race a QR login.
-                     if repair.as_ref().is_some_and(|task| !task.is_finished()) { continue; }
-                     let desk = d.clone();
-                     repair = Some(requests.spawn(async move {
-                         let Ok(slot) = desk.accounts.xiaomi.try_lock() else { return };
-                         if slot.is_none() && desk.core.module_enabled(Modules::XIAOMI) {
-                             let _ = nekodrop_core::xiaomi_account::XiaomiLyraAccountManager::ensure_receive().await;
-                         }
-                     }));
-                     continue;
-                 },
                  Some(job)=mcp_io.join_next(), if !mcp_io.is_empty()=>{
                      dirty=true;
                      if let Some(action)=job.ok().and_then(|job|access.finish_io(job,&mut s)){
@@ -966,9 +967,9 @@ async fn run(
                  Some(msg)=race_rx.recv()=>Input::Command(Some(Action::Race(msg))),
                  Some(event)=identity_rx.recv()=>event,
                  Some(event)=updates.recv()=>event,
-                 _=timer.tick()=>{if !settings.check_updates||updating||pending.is_some(){continue} Input::Command(Some(Action::BackgroundCheck))},
+                 _=timer.tick(), if !updater::NETWORK_UPDATES_DISABLED && settings.check_updates=>{if updating||pending.is_some(){continue} Input::Command(Some(Action::BackgroundCheck))},
                  ev=events.recv()=>Input::Frame(ev),
-                 _=tick.tick()=>Input::Tick,
+                 _=tokio::time::sleep_until(next_tick)=>Input::Tick,
         Some(sig)=radio.events.recv()=>Input::Radio(sig),
                };
         if let Input::Frame(Ok(v)) = &input {
@@ -1534,7 +1535,6 @@ async fn run(
                         }
                         if v["protocol"] == "airdrop" && v["data"]["event"] == "looking" {
                             beacon_room.event(&v["data"], std::time::Instant::now());
-                            dirty = true;
                         }
                         // An offer is already activity. Cancel a pending on-demand
                         // hand-back before waiting for a decision or an upload.
@@ -1580,7 +1580,6 @@ async fn run(
                         let was_enabled=settings.apple_id_on;
                         let was_listening = settings.discoverable;
                         let prev_language=settings.language.clone();
-                        let was_xiaomi = settings.xiaomi_share_on;
                         let updated = d.core.settings().map_err(err)?;
                         if updated.linked_devices != settings.linked_devices {
                             dispatch = None;
@@ -1588,11 +1587,6 @@ async fn run(
                             s.reload_links(&updated.linked_devices);
                         }
                         settings = updated;
-                        if !settings.xiaomi_share_on {
-                            if let Some(task) = repair.take() { task.abort(); }
-                        } else if !was_xiaomi {
-                            check_receiver.reset_immediately();
-                        }
                         // A stale preference must not activate Finder after removal or
                         // silently opt the user back in on a fresh installation.
                         if settings.finder_look && s.finder_installed != modules.has(Modules::FINDER) {
@@ -1656,7 +1650,7 @@ async fn run(
             },
             Input::Tick => {
                 race.poll(&d,&s);
-                counter += 1;
+                let tick_now = tokio::time::Instant::now();
                 if s.download.as_ref().is_some_and(|d| d.settled(std::time::Instant::now())) {
                     s.download = None;
                     dirty = true;
@@ -1697,7 +1691,8 @@ async fn run(
                         }
                     }
                 }
-                if counter % 50 == 1 || dirty && s.wifi["wifi"] != "connected" {
+                if tick_now >= next_address || dirty && s.wifi["wifi"] != "connected" {
+                    if tick_now >= next_address { next_address = tick_now + Duration::from_secs(2); }
                     let a = if cfg!(test) {
                         (String::new(), String::new())
                     } else {
@@ -1722,7 +1717,8 @@ async fn run(
                         dirty = true;
                     }
                 }
-                if counter % 25 == 1 {
+                if tick_now >= next_housekeeping {
+                    next_housekeeping = tick_now + Duration::from_secs(1);
                     dirty |= access.expire(&mut s.mcp);
                     if !s.mcp.tune{access.restore(&d);}
                     access.buffers.tick(&d,s.mcp.tune);
@@ -1743,7 +1739,10 @@ async fn run(
                     dirty |= s.protocols != protocols;
                     s.protocols = protocols;
                     s.online = !s.protocols.is_empty();
-                    if counter % 250 == 1 && (browse.panel || tr.has_air_work()) {
+                }
+                if tick_now >= next_touch {
+                    next_touch = tick_now + Duration::from_secs(10);
+                    if browse.panel || tr.has_air_work() {
                         if let Some(link) = d.core.service_link() {
                             link.touch().await;
                         }
@@ -1862,9 +1861,14 @@ async fn run(
                     *out.lock().unwrap() = s.clone();
                     dirty = false
                 }
+                let active = browse.panel || send_visible || tr.is_looking()
+                    || !tr.finished() || race.active() || dispatch.is_some() || s.download.is_some();
+                next_tick = tokio::time::Instant::now() + ui_tick_period(active);
             }
         }
         if dirty {
+            // Incoming events and settings changes should not wait for an idle tick.
+            next_tick = next_tick.min(tokio::time::Instant::now() + ACTIVE_UI_TICK);
             let (air, mta_busy) = tr.radio_activity();
             let mtav1_busy = tr.mtav1_busy();
             let quiet = air || beacon_room.wanted();

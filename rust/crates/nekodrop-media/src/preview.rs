@@ -4,7 +4,6 @@
 
 use nekodrop_transfer::names::is_sendable_url;
 use regex::Regex;
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -12,7 +11,6 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub const MAX_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
 pub const PREVIEW_TIMEOUT: Duration = Duration::from_millis(3500);
-const BILIBILI_HEAD_MAX_BYTES: usize = 98_304;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LinkPreview {
@@ -23,11 +21,6 @@ pub struct LinkPreview {
 fn youtube_id_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_-]{11}$").expect("valid youtube id regex"))
-}
-
-fn bvid_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"BV[0-9A-Za-z]{10}").expect("valid bvid regex"))
 }
 
 fn meta_tag_regex() -> &'static Regex {
@@ -127,7 +120,7 @@ pub async fn read_bounded_stream<R: AsyncRead + Unpin>(
     let mut buf = [0u8; 16_384];
     loop {
         let remaining = max_bytes - data.len();
-        let probe_len = buf.len().min(remaining + 1);
+        let probe_len = buf.len().min(remaining.saturating_add(1));
         let read = reader.read(&mut buf[..probe_len]).await.ok()?;
         if read > remaining {
             return None;
@@ -162,7 +155,7 @@ pub async fn read_bounded_response(
             .min(max_bytes),
     );
     while let Some(chunk) = response.chunk().await.ok()? {
-        if data.len() + chunk.len() > max_bytes {
+        if data.len().saturating_add(chunk.len()) > max_bytes {
             return None;
         }
         data.extend_from_slice(&chunk);
@@ -170,9 +163,7 @@ pub async fn read_bounded_response(
     Some(data)
 }
 
-/// Fetches `request` with a total `PREVIEW_TIMEOUT` (3500 ms) covering both headers and body,
-/// rejecting payloads exceeding `MAX_PREVIEW_BYTES` (2 MiB).
-// Modified 2026-12-30: never contact external preview providers.
+/// Compatibility API: this build never contacts external preview providers.
 pub async fn fetch_preview_bytes(
     _client: &reqwest::Client,
     _request: reqwest::Request,
@@ -181,49 +172,6 @@ pub async fn fetch_preview_bytes(
 pub async fn try_fetch_link_preview(_url: &str, existing_thumb: Option<&Path>) -> LinkPreview {
     LinkPreview { title: None, thumb_path: existing_thumb.map(Path::to_path_buf) }
 }
-
-async fn fetch_youtube_title(client: &reqwest::Client, video_id: &str) -> Option<String> {
-    let oembed = format!(
-        "https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={video_id}&format=json"
-    );
-    let req = client.get(oembed).build().ok()?;
-    let bytes = fetch_preview_bytes(client, req).await?;
-    let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    val.get("title")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
-async fn fetch_youtube_thumb_16x9(client: &reqwest::Client, video_id: &str) -> Option<PathBuf> {
-    let dir = std::env::temp_dir().join("nekodrop-previews");
-    std::fs::create_dir_all(&dir).ok()?;
-    let target = dir.join(format!("yt16x9-{video_id}.jpg"));
-    if target
-        .metadata()
-        .is_ok_and(|m| m.is_file() && m.len() > 1000)
-    {
-        return Some(target);
-    }
-    for variant in ["maxresdefault.jpg", "mqdefault.jpg"] {
-        let img_url = format!("https://i.ytimg.com/vi/{video_id}/{variant}");
-        let Ok(req) = client.get(img_url).build() else {
-            continue;
-        };
-        let Some(bytes) = fetch_preview_bytes(client, req).await else {
-            continue;
-        };
-        if bytes.len() < 1000 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
-            continue;
-        }
-        if write_atomic_preview(&target, &bytes).is_ok() {
-            return Some(target);
-        }
-    }
-    None
-}
-
 
 pub fn parse_bilibili_title(html: &str) -> Option<String> {
     let mut title = extract_meta_content(html, "og:title").or_else(|| {
@@ -286,39 +234,7 @@ fn html_unescape(s: &str) -> String {
         .replace("&apos;", "'")
 }
 
-async fn download_preview_image(
-    client: &reqwest::Client,
-    img_url: &str,
-    file_name: &str,
-    referer: &str,
-) -> Option<PathBuf> {
-    let dir = std::env::temp_dir().join("nekodrop-previews");
-    std::fs::create_dir_all(&dir).ok()?;
-    let target = dir.join(file_name);
-    if target
-        .metadata()
-        .is_ok_and(|m| m.is_file() && m.len() > 1000)
-    {
-        return Some(target);
-    }
-    let req = client
-        .get(img_url)
-        .header(reqwest::header::REFERER, referer)
-        .build()
-        .ok()?;
-    let bytes = fetch_preview_bytes(client, req).await?;
-    if bytes.len() < 1000 {
-        return None;
-    }
-    let is_jpg = bytes[0] == 0xFF && bytes[1] == 0xD8;
-    let is_png = bytes[0] == 0x89 && bytes[1] == 0x50;
-    if !is_jpg && !is_png {
-        return None;
-    }
-    write_atomic_preview(&target, &bytes).ok()?;
-    Some(target)
-}
-
+#[cfg(windows)]
 fn write_atomic_preview(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut tmp_name = target.as_os_str().to_os_string();
     tmp_name.push(".tmp");
@@ -391,6 +307,19 @@ fn thumbnail_once(path: &Path, video: bool) -> Option<PathBuf> {
     let target = dir.join(format!("thumb-{}.{ext}", uuid::Uuid::new_v4()));
     write_atomic_preview(&target, &bytes).ok()?;
     Some(target)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn external_preview_does_not_contact_a_server() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/preview", listener.local_addr().unwrap());
+    let client = reqwest::Client::new();
+    let req = client.get(&url).build().unwrap();
+    assert!(fetch_preview_bytes(&client, req).await.is_none());
+    let preview = try_fetch_link_preview(&url, None).await;
+    assert_eq!(preview, LinkPreview::default());
+    assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err());
 }
 
 #[cfg(test)]

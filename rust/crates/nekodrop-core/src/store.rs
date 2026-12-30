@@ -2,7 +2,6 @@
 //! Online plugin & theme store catalog verification and parsing matching
 //! `app/NekoDrop.Core/Modules/StoreCatalog.cs`.
 
-use crate::l10n::L;
 use crate::updater;
 use nekodrop_contracts::plugin_manifest::PluginManifest;
 use nekodrop_contracts::service_protocol::{
@@ -11,9 +10,7 @@ use nekodrop_contracts::service_protocol::{
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 use std::{fs, io, sync::OnceLock};
 use thiserror::Error;
 
@@ -530,129 +527,6 @@ impl StoreCatalog {
 
 }
 
-async fn fetch_small_bytes(http: &reqwest::Client, url: &str, mirrors: bool) -> Option<Vec<u8>> {
-    fetch_bounded_bytes(http, url, mirrors, 4 * 1024 * 1024).await
-}
-
-async fn fetch_bounded_bytes(
-    http: &reqwest::Client,
-    url: &str,
-    mirrors: bool,
-    limit: usize,
-) -> Option<Vec<u8>> {
-    let candidates = if mirrors {
-        updater::download_candidates(url)
-    } else {
-        vec![url.to_string()]
-    };
-    for candidate in candidates {
-        let Ok(mut resp) = http.get(&candidate).send().await else {
-            continue;
-        };
-        if resp.status() == reqwest::StatusCode::NOT_FOUND && candidate == url {
-            return None;
-        }
-        if !resp.status().is_success() {
-            continue;
-        }
-        if let Some(len) = resp.content_length() {
-            if len > limit as u64 {
-                return None;
-            }
-        }
-        let mut out = Vec::new();
-        let mut overflow = false;
-        while let Ok(Some(chunk)) = resp.chunk().await {
-            if out.len().saturating_add(chunk.len()) > limit {
-                overflow = true;
-                break;
-            }
-            out.extend_from_slice(&chunk);
-        }
-        if !overflow {
-            return Some(out);
-        }
-        return None;
-    }
-    None
-}
-
-async fn download_verified_package(
-    url: &str,
-    dest: &Path,
-    expected_sha256: &str,
-    expected_size: u64,
-    max_limit: u64,
-    progress: Option<&(dyn Fn(u8) + Send + Sync)>,
-) -> Option<PathBuf> {
-    if expected_size > max_limit || !StoreCatalog::is_valid_sha256(expected_sha256) {
-        return None;
-    }
-    let parent = dest.parent()?;
-    fs::create_dir_all(parent).ok()?;
-    let http = updater::build_http_client(Duration::from_secs(1800), "nekodrop-store").ok()?;
-
-    for candidate in updater::download_candidates(url) {
-        if stream_bounded_to_file(&http, &candidate, dest, max_limit, expected_size, progress).await
-        {
-            if matches!(StoreCatalog::verify_file_sha256(dest, expected_sha256), Ok(true)) {
-                return Some(dest.to_path_buf());
-            }
-        }
-        let _ = fs::remove_file(dest);
-    }
-    None
-}
-
-async fn stream_bounded_to_file(
-    http: &reqwest::Client,
-    url: &str,
-    dest: &Path,
-    max_limit: u64,
-    expected_size: u64,
-    progress: Option<&(dyn Fn(u8) + Send + Sync)>,
-) -> bool {
-    use tokio::io::AsyncWriteExt;
-
-    let Ok(mut resp) = http.get(url).send().await else {
-        return false;
-    };
-    if !resp.status().is_success() {
-        return false;
-    }
-    if let Some(len) = resp.content_length() {
-        if len > max_limit {
-            return false;
-        }
-    }
-    let Ok(mut file) = tokio::fs::File::create(dest).await else {
-        return false;
-    };
-    let total = resp.content_length().unwrap_or(expected_size);
-    let mut written: u64 = 0;
-    let mut last_pct: i16 = -1;
-
-    while let Ok(Some(chunk)) = resp.chunk().await {
-        written = written.saturating_add(chunk.len() as u64);
-        if written > max_limit {
-            return false;
-        }
-        if file.write_all(&chunk).await.is_err() {
-            return false;
-        }
-        if let Some(cb) = progress {
-            if total > 0 {
-                let pct = ((written * 100) / total).min(100) as u8;
-                if i16::from(pct) != last_pct {
-                    last_pct = i16::from(pct);
-                    cb(pct);
-                }
-            }
-        }
-    }
-    file.flush().await.is_ok()
-}
-
 // Compatibility API for CLI, daemon and existing library callers.
 pub const OFFICIAL_REPO: &str = StoreCatalog::OFFICIAL_REPO;
 pub const OFFICIAL_SOURCE: &str = StoreCatalog::OFFICIAL;
@@ -969,8 +843,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn download_verified_package_over_local_http_and_preview_limit() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn online_store_never_connects_to_package_or_preview_server() {
         use tokio::net::TcpListener;
 
         let payload = b"PK\x03\x04fake-nekoplugin-archive-bytes".to_vec();
