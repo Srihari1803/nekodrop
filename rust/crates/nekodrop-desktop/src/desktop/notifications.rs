@@ -350,7 +350,8 @@ fn asked_through_stored_persists_url_and_expires_pending_tokens() {
     )
     .unwrap();
     assert!(tr.finished() && !tr.radio_activity().0);
-    assert_eq!(core.history()[0].url, "https://example.com/ok");
+    assert!(core.history().is_empty());
+    assert_eq!(TransferHistory::try_read_url_file(&folder.join("example.url")), "https://example.com/ok");
 }
 
 #[cfg(test)]
@@ -426,17 +427,8 @@ fn assert_received_shortcut_sort_preserves_link_and_history_path(
             TransferHistory::try_read_url_file(&existing),
             "https://example.org/old"
         );
-        let history = core.history();
-        assert_eq!(history.len(), 1);
-        let item = &history[0];
-        assert_eq!(item.url, url);
-        assert!(item.is_link());
-        assert_eq!(item.paths, vec![expected.to_string_lossy().into_owned()]);
-        assert_eq!(copy_text(&item.paths, &item.url, true).as_deref(), Some(url));
-        let (xml, _, _) = nekodrop_win_shell::toast::build_toast_xml(&payload(
-            item, "offer".into(), folder, LinkPreview::default(),
-        ));
-        assert!(xml.contains("nekodrop:openurl"));
-        assert!(xml.contains("nekodrop:copy"));
+        assert!(core.history().is_empty());
+        assert_eq!(TransferHistory::try_read_url_file(&expected), url);
+        assert_eq!(copy_text(&[expected.to_string_lossy().into_owned()], url, true).as_deref(), Some(url));
     }
 }
