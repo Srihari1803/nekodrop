@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Transfer history, mirroring `app/NekoDrop.Core/Settings/History.cs`.
 //!
-//! Records are persisted as PascalCase JSON in `%LocalAppData%\nekodrop\history.json`
-//! and capped at `TransferHistory::MAX_ENTRIES`.
+//! Modified 2026-12-30: persistent history is disabled.
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -100,7 +99,7 @@ impl TransferRecord {
     }
 }
 
-/// Persists the most recent transfers.
+/// Compatibility helpers; persistent history is disabled.
 pub struct TransferHistory;
 
 impl TransferHistory {
@@ -132,24 +131,14 @@ impl TransferHistory {
         format!("{}{}", parsed.host, path)
     }
 
-    /// Reads the history file, returning an empty list when it is missing or
-    /// corrupt. At most `MAX_ENTRIES` records are returned.
-    pub fn load(path: &Path) -> Vec<TransferRecord> {
-        let Ok(text) = fs::read_to_string(path) else {
-            return Vec::new();
-        };
-        let Ok(mut items) = serde_json::from_str::<Vec<TransferRecord>>(text.trim_start_matches('\u{feff}')) else {
-            return Vec::new();
-        };
-        items.truncate(Self::MAX_ENTRIES);
-        items
+    /// Privacy fork: never read persistent transfer history.
+    pub fn load(_path: &Path) -> Vec<TransferRecord> {
+        Vec::new()
     }
 
-    /// Writes the history atomically, keeping only the first `MAX_ENTRIES`
-    /// records.
-    pub fn save(path: &Path, items: &[TransferRecord]) -> io::Result<()> {
-        let kept = &items[..items.len().min(Self::MAX_ENTRIES)];
-        crate::persistence::save_json(path, kept)
+    /// Privacy fork: never write persistent transfer history.
+    pub fn save(_path: &Path, _items: &[TransferRecord]) -> io::Result<()> {
+        Ok(())
     }
 
     /// Extracts a safe `http(s)` URL from a stored `.url` shortcut, `.webloc`
@@ -540,89 +529,14 @@ mod tests {
     }
 
     #[test]
-    fn saves_at_most_max_entries_and_round_trips() {
-        let dir = test_dir("truncation");
+    fn history_never_creates_or_reads_a_file() {
+        let dir = test_dir("privacy");
         let path = dir.join("history.json");
-
-        let items: Vec<TransferRecord> = (0..250)
-            .map(|index| {
-                let mut item = record(&format!("id{index:03}"));
-                item.name = format!("file{index}.bin");
-                item
-            })
-            .collect();
-        TransferHistory::save(&path, &items).unwrap();
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
-
-        let loaded = TransferHistory::load(&path);
-        assert_eq!(loaded.len(), TransferHistory::MAX_ENTRIES);
-        assert_eq!(loaded[0].id, "id000");
-        assert_eq!(loaded[199].id, "id199");
-
-        // Saving again over the existing file must succeed.
-        TransferHistory::save(&path, &loaded[..2]).unwrap();
-        assert_eq!(TransferHistory::load(&path).len(), 2);
-    }
-
-    #[test]
-    fn persistence_preserves_all_fields() {
-        let dir = test_dir("round-trip");
-        let path = dir.join("history.json");
-        let when = "2024-05-01T12:30:00Z".to_string();
-        let item = TransferRecord {
-            id: "roundtrip1".to_string(),
-            direction: "received".to_string(),
-            peer: "MacBook".to_string(),
-            name: "IMG_0001.HEIC".to_string(),
-            paths: vec!["C:\\Drop\\IMG_0001.HEIC".to_string()],
-            original_paths: Default::default(),
-            url: String::new(),
-            bytes: 4_194_304,
-            status: "failed".to_string(),
-            error: "connection reset".to_string(),
-            live_photo: true,
-            when,
-        };
-
-        TransferHistory::save(&path, std::slice::from_ref(&item)).unwrap();
-        let loaded = TransferHistory::load(&path);
-        assert_eq!(loaded, vec![item]);
-    }
-
-    #[test]
-    fn converted_originals_round_trip_without_changing_copy_paths() {
-        let mut row: TransferRecord =
-            serde_json::from_str(r#"{"Paths":["first.jpg","note.txt","last.jpg"]}"#).unwrap();
-        assert!(row.original_paths.is_empty());
-        assert!(serde_json::to_value(&row).unwrap().get("OriginalPaths").is_none());
-        row.original_paths.insert(0, "first.heic".into());
-        row.original_paths.insert(2, "last.heif".into());
-        let path = test_dir("originals").join("history.json");
-        TransferHistory::save(&path, std::slice::from_ref(&row)).unwrap();
-        let loaded = TransferHistory::load(&path);
-        assert_eq!(loaded[0].paths, ["first.jpg", "note.txt", "last.jpg"]);
-        assert_eq!(loaded[0].original_paths, row.original_paths);
-    }
-
-    #[test]
-    fn handles_missing_corrupt_and_csharp_history_files() {
-        let dir = test_dir("fallback");
-        assert!(TransferHistory::load(&dir.join("missing.json")).is_empty());
-
-        let broken = dir.join("broken.json");
-        fs::write(&broken, "not json").unwrap();
-        assert!(TransferHistory::load(&broken).is_empty());
-
-        // The C# app writes DateTime without an offset.
-        let csharp = dir.join("csharp.json");
-        fs::write(
-            &csharp,
-            r#"[{"Id":"abc","Direction":"received","When":"2024-05-01T12:30:00.1234567"}]"#,
-        )
-        .unwrap();
-        let loaded = TransferHistory::load(&csharp);
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].id, "abc");
-        assert!(loaded[0].when.starts_with("2024-05-01"));
+        TransferHistory::save(&path, &[record("private")]).unwrap();
+        assert!(!path.exists());
+        fs::write(&path, r#"[{"Id":"legacy"}]"#).unwrap();
+        assert!(TransferHistory::load(&path).is_empty());
+        TransferHistory::save(&path, &[record("new")]).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), r#"[{"Id":"legacy"}]"#);
     }
 }
