@@ -693,187 +693,34 @@ fn speed_metric(line: &str) -> bool {
         && line.bytes().all(|b| b.is_ascii_alphanumeric() || b" -_=:,.".contains(&b))
 }
 
-#[cfg(windows)]
-fn local_hms_ms() -> (u16, u16, u16, u16) {
-    #[repr(C)]
-    #[derive(Default)]
-    struct SystemTime {
-        year: u16,
-        month: u16,
-        day_of_week: u16,
-        day: u16,
-        hour: u16,
-        minute: u16,
-        second: u16,
-        milliseconds: u16,
-    }
-    unsafe extern "system" {
-        fn GetLocalTime(st: *mut SystemTime);
-    }
-    let mut st = SystemTime::default();
-    unsafe { GetLocalTime(&raw mut st) };
-    (st.hour, st.minute, st.second, st.milliseconds)
-}
-
-#[cfg(not(windows))]
-fn local_hms_ms() -> (u16, u16, u16, u16) {
-    let ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let secs = (ms / 1000) % 86_400;
-    (
-        (secs / 3600) as u16,
-        ((secs % 3600) / 60) as u16,
-        (secs % 60) as u16,
-        (ms % 1000) as u16,
-    )
-}
-
-const ENGINE_LOG_MAX_BYTES: u64 = 1024 * 1024;
-
-/// Mirrors the legacy client's `%LocalAppData%\nekodrop\engine.log` (1 MiB,
-/// rotated to `engine.log.old`) so `installer/report.ps1` sees current AirDrop
-/// and protocol logs/events instead of "no current engine.log".
-struct EngineLog {
-    tx: Option<std::sync::mpsc::SyncSender<String>>,
-    progress: std::collections::HashMap<String, std::time::Instant>,
-}
-
-impl EngineLog {
-    fn open(path: Option<std::path::PathBuf>) -> Self {
-        let tx = path.map(|file| {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<String>(512);
-            let _ = std::thread::Builder::new()
-                .name("nekodrop-engine-log".into())
-                .spawn(move || {
-                    for line in rx {
-                        append_engine_log_line(&file, &line, ENGINE_LOG_MAX_BYTES);
-                    }
-                });
-            tx
-        });
-        Self {
-            tx,
-            progress: std::collections::HashMap::new(),
-        }
-    }
-
-    fn format_frame(&mut self, v: &Value, now: std::time::Instant) -> Option<String> {
-        let protocol = v["protocol"].as_str().unwrap_or("");
-        match v["event"].as_str()? {
-            "protocol.log" => {
-                let raw = v["data"]["line"].as_str()?.trim_end_matches(['\r', '\n']);
-                if raw.is_empty() {
-                    return None;
-                }
-                if protocol.is_empty()
-                    || protocol == "airdrop"
-                    || raw.starts_with(&format!("{protocol}:"))
-                {
-                    Some(raw.to_owned())
-                } else {
-                    Some(format!("{protocol}: {raw}"))
-                }
+// Remove only the obsolete per-profile diagnostic files. The current client
+// keeps its bounded, sanitized diagnostics in memory instead.
+fn remove_legacy_transfer_logs(settings: &std::path::Path) {
+    for name in ["engine.log", "engine.log.old", "airdrop-speed.log", "airdrop-speed.log.old"] {
+        if let Err(error) = std::fs::remove_file(settings.with_file_name(name)) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("Could not remove a legacy transfer log");
             }
-            "protocol.failed" => {
-                let reason = v["data"]["reason"].as_str().unwrap_or("failed");
-                Some(format!("{protocol}: ERROR {reason}"))
-            }
-            "protocol.event" => {
-                let data = &v["data"];
-                let ev = data["event"].as_str().unwrap_or("");
-                if ev == "incoming" || (ev == "send" && data["state"] == "sending") {
-                    let key = format!("{protocol}:{ev}:{}", data["id"].as_str().unwrap_or(""));
-                    if self
-                        .progress
-                        .get(&key)
-                        .is_some_and(|last| now.duration_since(*last) < Duration::from_secs(2))
-                    {
-                        return None;
-                    }
-                    if self.progress.len() > 64 {
-                        self.progress.clear();
-                    }
-                    self.progress.insert(key, now);
-                }
-                let mut compact = data.clone();
-                if let Some(obj) = compact.as_object_mut() {
-                    obj.remove("icon");
-                }
-                serde_json::to_string(&compact).ok()
-            }
-            _ => None,
         }
-    }
-
-    fn record(&mut self, v: &Value) {
-        if self.tx.is_none() {
-            return;
-        }
-        let Some(body) = self.format_frame(v, std::time::Instant::now()) else {
-            return;
-        };
-        self.enqueue(&body);
-    }
-
-    fn enqueue(&self, body: &str) {
-        let (h, m, s, ms) = local_hms_ms();
-        let line = format!("{h:02}:{m:02}:{s:02}.{ms:03} {body}\n");
-        if let Some(tx) = &self.tx {
-            let _ = tx.try_send(line);
-        }
-    }
-}
-
-fn append_engine_log_line(file: &std::path::Path, line: &str, max_bytes: u64) {
-    use std::io::Write;
-    if let Some(parent) = file.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if file.metadata().is_ok_and(|m| m.len() >= max_bytes) {
-        let _ = std::fs::rename(file, file.with_extension("log.old"));
-    }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(file)
-    {
-        let _ = f.write_all(line.as_bytes());
     }
 }
 
 #[test]
-fn engine_log_formats_throttles_and_rotates() {
-    let mut log = EngineLog::open(None);
-    let t0 = std::time::Instant::now();
-    assert_eq!(
-        log.format_frame(
-            &json!({"event":"protocol.log","protocol":"airdrop","data":{"line":"2026-12-20 15:00:00,000 INFO Bluetooth beacon on"}}),
-            t0,
-        )
-        .as_deref(),
-        Some("2026-12-20 15:00:00,000 INFO Bluetooth beacon on"),
-    );
-    assert_eq!(
-        log.format_frame(
-            &json!({"event":"protocol.log","protocol":"mtav1","data":{"line":"BLE peripheral started"}}),
-            t0,
-        )
-        .as_deref(),
-        Some("mtav1: BLE peripheral started"),
-    );
-    let progress = json!({"event":"protocol.event","protocol":"airdrop","data":{"event":"incoming","id":"r1","done":100,"total":1000}});
-    assert!(log.format_frame(&progress, t0).is_some());
-    assert!(log.format_frame(&progress, t0 + Duration::from_millis(500)).is_none());
-    assert!(log.format_frame(&progress, t0 + Duration::from_secs(3)).is_some());
-
+fn legacy_transfer_logs_are_removed_without_touching_other_files() {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("engine.log");
-    append_engine_log_line(&file, "12:00:00.000 first line\n", 20);
-    append_engine_log_line(&file, "12:00:01.000 second line\n", 20);
-    assert!(dir.path().join("engine.log.old").is_file());
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "12:00:01.000 second line\n");
+    let settings = dir.path().join("settings.json");
+    std::fs::write(&settings, "{}").unwrap();
+    std::fs::write(dir.path().join("received.bin"), [42]).unwrap();
+    for name in ["engine.log", "engine.log.old", "airdrop-speed.log", "airdrop-speed.log.old"] {
+        std::fs::write(dir.path().join(name), "private transfer data").unwrap();
+    }
+    remove_legacy_transfer_logs(&settings);
+    remove_legacy_transfer_logs(&settings);
+    for name in ["engine.log", "engine.log.old", "airdrop-speed.log", "airdrop-speed.log.old"] {
+        assert!(!dir.path().join(name).exists());
+    }
+    assert_eq!(std::fs::read_to_string(settings).unwrap(), "{}");
+    assert_eq!(std::fs::read(dir.path().join("received.bin")).unwrap(), vec![42]);
 }
 
 // Listening is controlled by Discoverable. Searching for send targets is
@@ -928,6 +775,7 @@ async fn run(
     out: &Mutex<Snapshot>,
     mut events: tokio::sync::broadcast::Receiver<Value>,
 ) -> Result<(), String> {
+    remove_legacy_transfer_logs(&core.paths().settings);
     let mut previous = core.settings().map_err(err)?;
     if previous
         .plugin_settings
@@ -1027,12 +875,6 @@ async fn run(
     let mut mtav1_hold = false;
     let mut requests = tokio::task::JoinSet::new();
     let mut recent = TransferTrace::default();
-    let mut engine_log = EngineLog::open(
-        cfg!(not(test)).then(|| d.core.paths().settings.with_file_name("engine.log")),
-    );
-    // A protocol "ready" event does not imply the desktop restarted (#626).
-    // These best-effort lifecycle markers carry no arguments or user data.
-    engine_log.enqueue("desktop: runtime started");
     // Check immediately on startup, then recover an exited watcher without
     // waiting for the next Windows sign-in or toggling the plugin.
     let mut check_clash = tokio::time::Instant::now();
@@ -1132,7 +974,6 @@ async fn run(
         if let Input::Frame(Ok(v)) = &input {
             recent.record(v);
             feedback.observe(v);
-            engine_log.record(v);
             if s.mcp.enabled{access.observe(v);}
         }
         match input {
@@ -1181,7 +1022,6 @@ async fn run(
             Input::Radio(sig) => radio.handle(sig, &d.core, tr.is_looking()).await,
             Input::Command(cmd) => {
                 let Some(cmd) = cmd else {
-                    engine_log.enqueue("desktop: command channel closed");
                     break;
                 };
                 dirty = true;
@@ -1218,7 +1058,6 @@ async fn run(
                         if !s.mcp.tune {access.restore(&d);}
                     }
                     Action::Stop => {
-                        engine_log.enqueue("desktop: stop requested");
                         break;
                     }
                     Action::Request("hardware_options",args,tx)=>{
@@ -1632,18 +1471,6 @@ async fn run(
                         if let Some(line) = v["data"]["line"].as_str().filter(|line| speed_metric(line)) {
                             feedback.sample(line,&Value::Null);
                             if s.mcp.enabled {access.sample(line,&s.wifi);}
-                            let file = d.core.paths().settings.with_file_name("airdrop-speed.log");
-                            let line = format!("{} {} mta={} quickshare={}\n",
-                                nekodrop_core::APP_VERSION, line, settings.mta_on, settings.quick_share_on);
-                            requests.spawn_blocking(move || {
-                                use std::io::Write;
-                                if file.metadata().is_ok_and(|m| m.len() >= 1024 * 1024) {
-                                    let _ = std::fs::rename(&file, file.with_extension("log.old"));
-                                }
-                                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
-                                    let _ = f.write_all(line.as_bytes());
-                                }
-                            });
                         }
                     }
                     "plugin.call" if v["data"]["name"]=="set_page"=>{

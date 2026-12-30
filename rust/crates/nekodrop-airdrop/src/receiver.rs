@@ -312,7 +312,7 @@ fn is_port_blocked(e: &io::Error) -> bool {
         || matches!(e.raw_os_error(), Some(10013 | 10048))
 }
 
-fn bind_spare(preferred: u16) -> io::Result<(TcpListener, u16)> {
+fn bind_spare(preferred: u16, address: Ipv6Addr) -> io::Result<(TcpListener, u16)> {
     let mut ports = vec![preferred];
     for p in spare_ports() {
         if p != preferred {
@@ -325,12 +325,13 @@ fn bind_spare(preferred: u16) -> io::Result<(TcpListener, u16)> {
         sock.set_only_v6(true)?;
         // Leave SO_REUSEADDR off so a bound or Hyper-V excluded port is reported honestly.
         let _ = sock.set_reuse_address(false);
-        match sock.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into()) {
+        match sock.bind(&SocketAddr::from((address, port)).into()) {
             Ok(()) => {
                 sock.listen(128)?;
                 sock.set_nonblocking(true)?;
                 let listener = TcpListener::from_std(sock.into())?;
-                return Ok((listener, port));
+                let bound_port = listener.local_addr()?.port();
+                return Ok((listener, bound_port));
             }
             Err(e) if is_port_blocked(&e) && i < last_idx => {
                 log::warn!("port {port} unavailable ({e}), trying the next");
@@ -412,7 +413,8 @@ impl Receiving {
             s.interface_index = index;
             (s.port, s.flags, s.name.clone(), s.dest.clone())
         };
-        let (listener, port) = match bind_spare(preferred_port) {
+        let bind_address = if self.loopback { Ipv6Addr::LOCALHOST } else { Ipv6Addr::UNSPECIFIED };
+        let (listener, port) = match bind_spare(preferred_port, bind_address) {
             Ok(x) => x,
             Err(e) => {
                 let held = e.kind() == io::ErrorKind::AddrInUse || e.raw_os_error() == Some(10048);
@@ -486,7 +488,7 @@ impl Receiving {
         }
 
         log::info!("receiving as {name} on port {port} into {}", dest.display());
-        if std::env::var("NEKODROP_BLE_STANDBY").as_deref() == Ok("1") {
+        if !self.loopback && std::env::var("NEKODROP_BLE_STANDBY").as_deref() == Ok("1") {
             self.beacon = Some(tokio::task::spawn_blocking(|| Beacon::acquire(false)));
         }
         self.say(true, None, port);
@@ -1304,6 +1306,82 @@ mod tests {
         dict.insert("type".into(), PlistValue::String("public.text".into()));
         dict.insert("value".into(), PlistValue::String(format!("{url} 说明")));
         assert_eq!(classify(vec![PlistValue::Dictionary(dict)]), (vec![], Some(format!("{url} 说明"))));
+    }
+
+    // Real native sender + receiver over IPv6 TLS, with no mDNS/BLE or LocalSend.
+    #[tokio::test]
+    async fn native_loopback_requires_consent_and_transfers_bytes() {
+        use crate::sender::{self, Outcome, SendWatch};
+
+        struct TestDir(PathBuf);
+        impl Drop for TestDir {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let dir = TestDir(std::env::temp_dir().join(format!("nd-native-{}", uuid::Uuid::new_v4())));
+        let out = dir.0.join("received");
+        std::fs::create_dir_all(&out).unwrap();
+        let src = dir.0.join("payload.bin");
+        let bytes: Vec<u8> = (0..131073).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src, &bytes).unwrap();
+
+        let (inc, events) = crate::engine::tests::incoming();
+        {
+            let mut s = inc.settings.lock().unwrap();
+            s.dest = out.clone();
+            s.ask = true;
+            s.port = 0;
+            s.name = "Native loopback".into();
+        }
+        // An upload without an accepted /Ask must never open a transfer.
+        assert!(inc.upload_started(None, Some(bytes.len() as u64), None).is_none());
+        let keys = dir.0.join("keys");
+        let tls = identity::server_config(&keys).unwrap();
+        let client = identity::client_config().unwrap();
+        let mut receiver = Receiving::new(inc.events.clone(), inc.settings.clone(), inc.clone(), tls, true);
+        assert!(receiver.start(0, Ipv6Addr::LOCALHOST));
+        let port = inc.settings.lock().unwrap().port;
+        assert_ne!(port, 0);
+        let files = sender::outgoing(&[src.to_string_lossy().into_owned()]).unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(30), async {
+            let peer = sender::receiver_identity(Ipv6Addr::LOCALHOST, port, 0, client.clone())
+                .await.unwrap().expect("native discovery response");
+            assert_eq!(peer.name, "Native loopback");
+
+            for (index, accept) in [false, true].into_iter().enumerate() {
+                let w = SendWatch::new(inc.events.clone(), format!("native-{index}"),
+                    sender::payload_bytes(&files), peer.certificate.clone(), Box::new(|| {}));
+                let send = sender::deliver(Ipv6Addr::LOCALHOST, port, 0, client.clone(),
+                    "Native sender", &files, None, &w);
+                let consent = async {
+                    let id = loop {
+                        let found = {
+                            let buf = events.lock().unwrap();
+                            String::from_utf8_lossy(&buf).lines()
+                                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                                .filter(|v| v["event"] == "asked")
+                                .nth(index)
+                                .and_then(|v| v["id"].as_str().map(str::to_owned))
+                        };
+                        if let Some(id) = found { break id; }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    };
+                    assert!(!out.join("payload.bin").exists(), "no write before manual consent");
+                    assert!(inc.answer(&id, accept));
+                };
+                let (outcome, ()) = tokio::join!(send, consent);
+                if accept {
+                    assert_eq!(outcome.unwrap(), Outcome::Sent);
+                    assert_eq!(std::fs::read(out.join("payload.bin")).unwrap(), bytes);
+                } else {
+                    assert_eq!(outcome.unwrap(), Outcome::Declined);
+                    assert!(!out.join("payload.bin").exists());
+                }
+            }
+        }).await;
+        receiver.stop(None).await;
+        result.expect("native AirDrop transfer timed out");
+        assert!(!inc.busy());
     }
 
     #[tokio::test]
