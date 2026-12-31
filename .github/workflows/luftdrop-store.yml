@@ -1,0 +1,55 @@
+name: Luft Drop Store (Windows x64)
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/luftdrop-store.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: luftdrop-store-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: luftdrop-store
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTFLAGS: '-C target-feature=+crt-static'
+    steps:
+      - name: Check out the independent Luft Drop branch
+        uses: actions/checkout@v4
+        with:
+          ref: feature/luftdrop-store
+          persist-credentials: false
+      - name: Set up stable Windows MSVC Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt
+          rustup override set stable
+          rustc --version
+          cargo --version
+      - name: Resolve dependencies
+        run: cargo generate-lockfile
+      - name: Test file transfer and validation
+        run: cargo test --locked --all-targets
+      - name: Compile release executable
+        run: cargo build --locked --release
+      - name: Package unsigned MSIX
+        run: ./packaging/package.ps1
+      - name: Upload Store package and dependency lock
+        uses: actions/upload-artifact@v4
+        with:
+          name: LuftDrop-Store-x64
+          path: |
+            luftdrop-store/target/store/*.msix
+            luftdrop-store/Cargo.lock
+          if-no-files-found: error
+          retention-days: 30
