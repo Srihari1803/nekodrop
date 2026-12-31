@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Luft Drop</title><style>
+:root{color-scheme:light dark;font:16px/1.5 system-ui,sans-serif;--accent:#7bc6ff}*{box-sizing:border-box}
+body{margin:0;background:#101b2c;color:#ecf4ff}main{max-width:640px;margin:auto;padding:28px 20px}
+header{display:flex;align-items:center;gap:12px;margin:6px 0 24px}.mark{width:44px;height:44px;display:grid;place-items:center;background:#24496e;border-radius:14px;color:#bfe4ff;font-size:26px;font-weight:bold}
+h1{font-size:26px;margin:0}h2{font-size:18px;margin:0 0 12px}.muted{color:#a7bacf;margin:6px 0}
+.card{border:1px solid #30445e;border-radius:16px;padding:20px;margin:16px 0;background:#18283d}
+.notice{color:#f9d9a1;font-size:14px}.file{display:flex;gap:12px;align-items:center;justify-content:space-between;padding:12px 0;border-bottom:1px solid #30445e}
+.file:last-child{border:0}.name{overflow-wrap:anywhere;min-width:0}.size{font-size:13px;color:#a7bacf}
+button,a.action{display:inline-flex;align-items:center;justify-content:center;min-height:44px;background:#a5d6ff;color:#101b2c;padding:9px 16px;border:0;border-radius:9px;font:inherit;font-weight:650;text-decoration:none;cursor:pointer;flex:none}
+button:disabled{opacity:.55;cursor:not-allowed}input{width:100%;margin:12px 0}#status{white-space:pre-wrap;overflow-wrap:anywhere}footer{font-size:13px;color:#a7bacf}
+</style></head>
+<body><main><header><div class="mark" aria-hidden="true">L</div><div><h1>Luft Drop</h1><p class="muted">Local Wi-Fi transfer</p></div></header>
+<p class="notice">This temporary link grants access to the shared files. The connection is not encrypted. Use a private, trusted Wi-Fi network and do not forward the link.</p>
+<section class="card"><h2>Files from your PC</h2><div id="files"><p class="muted">Connecting…</p></div></section>
+<section class="card" id="receive" hidden><h2>Send files to your PC</h2><p class="muted" id="limit"></p><input id="picker" type="file" multiple aria-label="Choose files to send"><button id="send" disabled>Send selected files</button><p id="status" role="status" aria-live="polite"></p></section>
+<p id="error" role="alert"></p><footer>The PC must keep this session open. It expires automatically after 15 minutes.</footer></main>
+<script>
+"use strict";
+const byId=id=>document.getElementById(id);
+function size(n){return n<1024?n+" B":n<1048576?(n/1024).toFixed(1)+" KB":(n/1048576).toFixed(1)+" MB"}
+async function refresh(){
+ try{
+  const response=await fetch("files",{cache:"no-store"});
+  if(!response.ok)throw Error("Session is not available");
+  const session=await response.json();
+  byId("files").replaceChildren();
+  if(!session.files.length){const p=document.createElement("p");p.className="muted";p.textContent="No files shared by the PC.";byId("files").append(p)}
+  for(const item of session.files){
+   const row=document.createElement("div");row.className="file";
+   const details=document.createElement("div");details.className="name";
+   const name=document.createElement("div");name.textContent=item.name;
+   const bytes=document.createElement("div");bytes.className="size";bytes.textContent=size(item.bytes);
+   details.append(name,bytes);
+   const link=document.createElement("a");link.className="action";link.href="download/"+item.index;link.download=item.name;link.textContent="Download";
+   row.append(details,link);byId("files").append(row)
+  }
+  byId("receive").hidden=!session.receiving;
+  byId("limit").textContent="Maximum "+size(session.max_bytes)+" per file.";
+  byId("picker").addEventListener("change",()=>{byId("send").disabled=!byId("picker").files.length});
+  byId("send").addEventListener("click",async()=>{
+   const selected=Array.from(byId("picker").files);byId("send").disabled=true;byId("picker").disabled=true;
+   let results=[];
+   for(const file of selected){
+    try{
+     if(file.size>session.max_bytes)throw Error("File is too large");
+     byId("status").textContent="Sending "+file.name+"…";
+     const response=await fetch("upload?name="+encodeURIComponent(file.name),{method:"POST",headers:{"Content-Type":"application/octet-stream"},body:file});
+     if(!response.ok)throw Error("PC rejected the file ("+response.status+")");
+     results.push("Received: "+file.name)
+    }catch(error){results.push("Not sent: "+file.name+" — "+error.message)}
+   }
+   byId("status").textContent=results.join("\n");byId("picker").value="";byId("picker").disabled=false;
+  });
+ }catch(error){byId("files").textContent="Unable to connect. Check that the PC session is still active.";byId("error").textContent=error.message}
+}
+refresh();
+</script></body></html>
