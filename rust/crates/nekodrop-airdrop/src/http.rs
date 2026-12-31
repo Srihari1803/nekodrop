@@ -50,17 +50,39 @@ impl BodyError {
 
 /// Validate framing before any body is read or 100 Continue is sent.
 pub fn framing(head: &Head, limit: u64) -> Result<Framing, BodyError> {
-    if let Some(te) = head.header("Transfer-Encoding").filter(|v| !v.is_empty()) {
-        let parts: Vec<String> = te.split(',').map(|p| p.trim().to_ascii_lowercase()).collect();
-        if parts != ["chunked"] {
-            return Err(BodyError::new(400, format!("unsupported Transfer-Encoding: {te:?}")));
+    // Inspect all framing headers, not only the first. Accept identical
+    // repeated lengths, but reject ambiguous or conflicting declarations.
+    let mut encodings = head.headers.iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("Transfer-Encoding"))
+        .flat_map(|(_, v)| v.split(','))
+        .map(str::trim);
+    if let Some(encoding) = encodings.next() {
+        if !encoding.eq_ignore_ascii_case("chunked") || encodings.next().is_some() {
+            return Err(BodyError::new(400, "unsupported Transfer-Encoding"));
+        }
+        if head.header("Content-Length").is_some() {
+            return Err(BodyError::new(400, "conflicting Transfer-Encoding and Content-Length"));
         }
         return Ok(Framing::Chunked);
     }
-    let Some(v) = head.header("Content-Length") else {
+    let mut length = None;
+    for value in head.headers.iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
+        .flat_map(|(_, v)| v.split(','))
+        .map(str::trim)
+    {
+        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(BodyError::new(400, "invalid Content-Length"));
+        }
+        let n: u64 = value.parse().map_err(|_| BodyError::new(400, "invalid Content-Length"))?;
+        if length.is_some_and(|previous| previous != n) {
+            return Err(BodyError::new(400, "conflicting Content-Length values"));
+        }
+        length = Some(n);
+    }
+    let Some(n) = length else {
         return Err(BodyError::new(400, "request body needs Content-Length or chunked encoding"));
     };
-    let n: u64 = v.trim().parse().map_err(|_| BodyError::new(400, format!("invalid Content-Length: {v:?}")))?;
     if n > limit {
         return Err(BodyError::new(413, format!("request body exceeds {limit}-byte limit")));
     }
@@ -189,6 +211,9 @@ impl<S: AsyncRead + Unpin> Conn<S> {
 
     /// A whole small body into memory.
     pub async fn read_small_body(&mut self, head: &Head, limit: u64, idle: Duration) -> Result<Vec<u8>, BodyError> {
+        // This path buffers metadata, not files. Keep the bound valid on
+        // narrower targets too, even when the caller provides a large limit.
+        let limit = limit.min(isize::MAX as u64);
         let fr = framing(head, limit)?;
         let mut out = Vec::new();
         let io_err = |e: io::Error| {
@@ -204,7 +229,7 @@ impl<S: AsyncRead + Unpin> Conn<S> {
                     if self.buffered().is_empty() && self.fill_timeout(idle).await.map_err(io_err)? == 0 {
                         return Err(BodyError::new(400, "truncated request body"));
                     }
-                    let take = (n as usize - out.len()).min(self.buffered().len());
+                    let take = (n - out.len() as u64).min(self.buffered().len() as u64) as usize;
                     out.extend_from_slice(&self.buffered()[..take]);
                     self.consume(take);
                 }
@@ -222,18 +247,18 @@ impl<S: AsyncRead + Unpin> Conn<S> {
                     self.skip_trailers(idle).await.map_err(io_err)?;
                     return Ok(out);
                 }
-                if out.len() as u64 + size > limit {
+                if size > limit.saturating_sub(out.len() as u64) {
                     return Err(BodyError::new(413, format!("request body exceeds {limit}-byte limit")));
                 }
-                let mut left = size as usize;
+                let mut left = size;
                 while left > 0 {
                     if self.buffered().is_empty() && self.fill_timeout(idle).await.map_err(io_err)? == 0 {
                         return Err(BodyError::new(400, "truncated chunk data"));
                     }
-                    let take = left.min(self.buffered().len());
+                    let take = left.min(self.buffered().len() as u64) as usize;
                     out.extend_from_slice(&self.buffered()[..take]);
                     self.consume(take);
-                    left -= take;
+                    left -= take as u64;
                 }
                 self.chunk_end(idle).await?;
             },
@@ -325,8 +350,12 @@ pub fn chunk_size(line: &[u8]) -> Result<u64, BodyError> {
     }
     let token = line.split(|&b| b == b';').next().unwrap_or(b"");
     let token = String::from_utf8_lossy(token);
-    u64::from_str_radix(token.trim(), 16)
-        .map_err(|_| BodyError::new(400, format!("invalid chunk size: {:?}", &token.chars().take(40).collect::<String>())))
+    let token = token.trim();
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(BodyError::new(400, "invalid chunk size"));
+    }
+    u64::from_str_radix(token, 16)
+        .map_err(|_| BodyError::new(400, "invalid chunk size"))
 }
 
 fn find_head_end(b: &[u8]) -> Option<usize> {
@@ -405,4 +434,66 @@ async fn reused_buffer_keeps_only_live_bytes_across_cancellation_and_eof() {
     drop(writer);
     assert_eq!(conn.fill().await.unwrap(),0);
     assert_eq!(conn.buffered(),b"x");
+}
+
+
+#[cfg(test)]
+fn test_head(headers: &[(&str, &str)]) -> Head {
+    Head {
+        first: "POST".into(),
+        second: "/Discover".into(),
+        headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn framing_rejects_conflicts_and_invalid_lengths() {
+    assert_eq!(framing(&test_head(&[("Content-Length", "4"), ("content-length", "4, 004")]), 4).unwrap(), Framing::Length(4));
+    assert_eq!(framing(&test_head(&[("TRANSFER-ENCODING", " Chunked ")]), 4).unwrap(), Framing::Chunked);
+    for headers in [
+        vec![("Content-Length", "2"), ("content-length", "3")],
+        vec![("Content-Length", "2, 3")],
+        vec![("Content-Length", "+2")],
+        vec![("Content-Length", "18446744073709551616")],
+        vec![("Content-Length", "")],
+        vec![("Content-Length", "2"), ("Transfer-Encoding", "chunked")],
+        vec![("Transfer-Encoding", "chunked"), ("transfer-encoding", "chunked")],
+        vec![("Transfer-Encoding", "gzip, chunked")],
+        vec![("Transfer-Encoding", "")],
+        vec![],
+    ] {
+        assert_eq!(framing(&test_head(&headers), 8).unwrap_err().status, 400, "{headers:?}");
+    }
+    assert_eq!(framing(&test_head(&[("Content-Length", "9")]), 8).unwrap_err().status, 413);
+}
+
+#[cfg(test)]
+#[test]
+fn chunk_size_requires_unsigned_hex_digits() {
+    assert_eq!(chunk_size(b"Ab;ext=1\r\n").unwrap(), 171);
+    assert_eq!(chunk_size(b"0\n").unwrap(), 0);
+    for invalid in [b"+1\r\n".as_slice(), b"-1\r\n", b"10000000000000000\r\n", b"\r\n", b"1"] {
+        assert_eq!(chunk_size(invalid).unwrap_err().status, 400);
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn huge_chunk_is_rejected_after_a_valid_prefix_without_overflow() {
+    let mut c = Conn::new(&b"1\r\na\r\nffffffffffffffff\r\n"[..]);
+    let h = test_head(&[("Transfer-Encoding", "chunked")]);
+    let error = c.read_small_body(&h, 8, Duration::from_secs(1)).await.unwrap_err();
+    assert_eq!(error.status, 413);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn small_body_keeps_pipelined_headers_and_tolerates_apple_eof() {
+    let h = test_head(&[("Transfer-Encoding", "chunked")]);
+    let mut c = Conn::new(&b"3\r\nabc\r\n0\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"[..]);
+    assert_eq!(c.read_small_body(&h, 3, Duration::from_secs(1)).await.unwrap().as_slice(), b"abc");
+    assert_eq!(c.final_head(Duration::from_secs(1)).await.unwrap().status(), 200);
+    let mut c = Conn::new(&b"3\r\nabc\r\n"[..]);
+    assert_eq!(c.read_small_body(&h, 3, Duration::from_secs(1)).await.unwrap().as_slice(), b"abc");
 }

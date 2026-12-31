@@ -580,6 +580,12 @@ async fn serve_tls(
                 }
             }
             "POST" if path == "/Discover" || path == "/Ask" => {
+                // Refuse ambiguous or oversized metadata before inviting
+                // the peer to send it, as in the upload path.
+                if let Err(e) = http::framing(&head, MAX_METADATA_BYTES) {
+                    let _ = reject(&mut conn, path, e.status, &e.message).await;
+                    break;
+                }
                 if head.header("Expect").is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
                     && (conn.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.is_err() || conn.flush().await.is_err())
                 {
@@ -1178,7 +1184,7 @@ async fn stream_upload<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                         Err(e) => return Err(UploadFail::Http(400, e.to_string())),
                     }
                 }
-                let take = (left as usize).min(conn.buffered().len());
+                let take = left.min(conn.buffered().len() as u64) as usize;
                 transferred += take as u64;
                 check_rate(extractor.network_start(started), transferred, Some(expected), || format!("the last {left} of {expected} bytes"), 0)?;
                 extractor.feed(&conn.buffered()[..take], incoming, acc).await?;
@@ -1267,7 +1273,7 @@ async fn stream_upload<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                             Err(e) => return Err(UploadFail::Http(400, e.to_string())),
                         }
                     }
-                    let take = (left as usize).min(conn.buffered().len());
+                    let take = left.min(conn.buffered().len() as u64) as usize;
                     transferred += take as u64;
                     wire_total += take as u64;
                     check_rate(extractor.network_start(started), transferred, None, || format!("the last {left} of {size} bytes"), chunks)?;
@@ -1344,6 +1350,24 @@ mod tests {
         let files = sender::outgoing(&[src.to_string_lossy().into_owned()]).unwrap();
 
         let result = tokio::time::timeout(Duration::from_secs(30), async {
+            // Invalid metadata must receive a final rejection, rather than
+            // 100 Continue inviting a body the receiver cannot accept.
+            for (endpoint, headers, expected) in [
+                ("/Discover", "Content-Length: 1\r\nContent-Length: 2\r\n", 400),
+                ("/Ask", "Content-Length: 1048577\r\n", 413),
+            ] {
+                let tcp = TcpStream::connect((Ipv6Addr::LOCALHOST, port)).await.unwrap();
+                let stream = tokio_rustls::TlsConnector::from(client.clone())
+                    .connect(tokio_rustls::rustls::pki_types::ServerName::try_from("airdrop.local").unwrap(), tcp)
+                    .await.unwrap();
+                let mut conn = Conn::new(stream);
+                let request = format!("POST {endpoint} HTTP/1.1\r\nHost: airdrop.local\r\nExpect: 100-continue\r\n{headers}\r\n");
+                conn.write_all(request.as_bytes()).await.unwrap();
+                conn.flush().await.unwrap();
+                let response = conn.read_head(Duration::from_secs(5)).await.unwrap().unwrap();
+                assert_eq!(response.status(), expected);
+            }
+
             let peer = sender::receiver_identity(Ipv6Addr::LOCALHOST, port, 0, client.clone())
                 .await.unwrap().expect("native discovery response");
             assert_eq!(peer.name, "Native loopback");
